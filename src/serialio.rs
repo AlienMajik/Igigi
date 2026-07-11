@@ -1,0 +1,213 @@
+//! Unified byte-stream I/O for LunarCore.
+//!
+//! The Heltec V4 exposes its USB-C port through the ESP32-S3's native
+//! USB-Serial-JTAG peripheral (there is no CP2102 bridge like the V3), so app
+//! traffic over USB arrives via that peripheral, not UART0. UART0 (GPIO43/44)
+//! remains available on the header. BLE NUS is a third byte stream; its TX
+//! side is buffered here and drained by the main loop into GATT notifications.
+//!
+//! USB access is done directly through the USB-Serial-JTAG EP1 registers
+//! (polled, no driver). Log output uses ESP-IDF's secondary console on the
+//! same port — the proven-working path on this board — and is globally muted
+//! while an app is using USB as a protocol channel so log text can never
+//! corrupt protocol framing.
+
+use core::cell::{Cell, RefCell};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use esp_idf_hal::uart::UartDriver;
+use heapless::Vec;
+
+pub const BLE_TX_BUFFER: usize = 4096;
+
+/// After an app sends bytes over USB, keep logs muted this long past the last
+/// received byte. Matches the serial protocol idle reset.
+const USB_LOG_MUTE_MS: u32 = 30_000;
+
+static LAST_USB_RX_MS: AtomicU32 = AtomicU32::new(0);
+static LOGS_MUTED: AtomicBool = AtomicBool::new(false);
+
+// ESP32-S3 USB-Serial-JTAG EP1 data/status registers (TRM chapter 30).
+const USJ_EP1_REG: *mut u32 = esp_idf_sys::DR_REG_USB_SERIAL_JTAG_BASE as *mut u32;
+const USJ_EP1_CONF_REG: *mut u32 = (esp_idf_sys::DR_REG_USB_SERIAL_JTAG_BASE + 4) as *mut u32;
+const USJ_WR_DONE: u32 = 1 << 0;
+const USJ_IN_EP_DATA_FREE: u32 = 1 << 1;
+const USJ_OUT_EP_DATA_AVAIL: u32 = 1 << 2;
+
+fn now_ms() -> u32 {
+    #[cfg(target_arch = "xtensa")]
+    unsafe {
+        esp_idf_sys::xTaskGetTickCount() as u32
+    }
+    #[cfg(not(target_arch = "xtensa"))]
+    0
+}
+
+/// Silence all log output (Rust and C side). Called as soon as an app sends
+/// protocol bytes over USB so logs on the shared secondary console can't
+/// corrupt frames.
+pub fn mute_logs() {
+    if !LOGS_MUTED.swap(true, Ordering::SeqCst) {
+        log::set_max_level(log::LevelFilter::Off);
+        #[cfg(target_arch = "xtensa")]
+        unsafe {
+            esp_idf_sys::esp_log_level_set(
+                b"*\0".as_ptr() as *const core::ffi::c_char,
+                esp_idf_sys::esp_log_level_t_ESP_LOG_NONE,
+            );
+        }
+    }
+}
+
+pub fn unmute_logs() {
+    if LOGS_MUTED.swap(false, Ordering::SeqCst) {
+        log::set_max_level(log::LevelFilter::Info);
+        #[cfg(target_arch = "xtensa")]
+        unsafe {
+            esp_idf_sys::esp_log_level_set(
+                b"*\0".as_ptr() as *const core::ffi::c_char,
+                esp_idf_sys::esp_log_level_t_ESP_LOG_INFO,
+            );
+        }
+    }
+}
+
+/// Unmute once USB has been idle long enough for the protocol to have reset.
+pub fn maybe_unmute(now: u32) {
+    if LOGS_MUTED.load(Ordering::SeqCst) {
+        let last = LAST_USB_RX_MS.load(Ordering::Relaxed);
+        if last == 0 || now.wrapping_sub(last) > USB_LOG_MUTE_MS {
+            unmute_logs();
+        }
+    }
+}
+
+/// Read available bytes from the USB-C port (EP1 RX FIFO), non-blocking.
+pub fn usb_read(buf: &mut [u8]) -> usize {
+    #[cfg(target_arch = "xtensa")]
+    {
+        let mut n = 0;
+        unsafe {
+            while n < buf.len()
+                && (core::ptr::read_volatile(USJ_EP1_CONF_REG) & USJ_OUT_EP_DATA_AVAIL) != 0
+            {
+                buf[n] = (core::ptr::read_volatile(USJ_EP1_REG) & 0xFF) as u8;
+                n += 1;
+            }
+        }
+        if n > 0 {
+            LAST_USB_RX_MS.store(now_ms(), Ordering::Relaxed);
+        }
+        n
+    }
+    #[cfg(not(target_arch = "xtensa"))]
+    {
+        let _ = buf;
+        0
+    }
+}
+
+/// Write bytes to the USB-C port (EP1 TX FIFO), polled. Waits briefly for
+/// FIFO space; drops the remainder if the host stops draining (never stalls
+/// the main loop).
+pub fn usb_write(data: &[u8]) -> usize {
+    #[cfg(target_arch = "xtensa")]
+    {
+        let mut written = 0;
+        unsafe {
+            for &b in data {
+                let mut spins = 0u32;
+                while (core::ptr::read_volatile(USJ_EP1_CONF_REG) & USJ_IN_EP_DATA_FREE) == 0 {
+                    spins += 1;
+                    if spins > 50_000 {
+                        // Host not draining: flush what we have and give up.
+                        core::ptr::write_volatile(USJ_EP1_CONF_REG, USJ_WR_DONE);
+                        return written;
+                    }
+                }
+                core::ptr::write_volatile(USJ_EP1_REG, b as u32);
+                written += 1;
+            }
+            // Signal the peripheral to send the (possibly partial) packet.
+            core::ptr::write_volatile(USJ_EP1_CONF_REG, USJ_WR_DONE);
+        }
+        written
+    }
+    #[cfg(not(target_arch = "xtensa"))]
+    {
+        let _ = data;
+        0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SerialSource {
+    Uart,
+    UsbJtag,
+    BleNus,
+}
+
+pub struct SerialIo<'d> {
+    uart: UartDriver<'d>,
+    active: Cell<SerialSource>,
+    ble_tx: RefCell<Vec<u8, BLE_TX_BUFFER>>,
+}
+
+impl<'d> SerialIo<'d> {
+    pub fn new(uart: UartDriver<'d>) -> Self {
+        Self {
+            uart,
+            active: Cell::new(SerialSource::Uart),
+            ble_tx: RefCell::new(Vec::new()),
+        }
+    }
+
+    pub fn set_active(&self, source: SerialSource) {
+        self.active.set(source);
+    }
+
+    pub fn active(&self) -> SerialSource {
+        self.active.get()
+    }
+
+    /// Write to the currently active byte stream.
+    pub fn write(&self, data: &[u8]) -> usize {
+        match self.active.get() {
+            SerialSource::Uart => self.uart.write(data).unwrap_or(0),
+            SerialSource::UsbJtag => usb_write(data),
+            SerialSource::BleNus => {
+                let mut buf = self.ble_tx.borrow_mut();
+                let n = data.len().min(buf.capacity() - buf.len());
+                let _ = buf.extend_from_slice(&data[..n]);
+                n
+            }
+        }
+    }
+
+    /// Non-blocking read from the header UART (GPIO43/44).
+    pub fn read_uart(&self, buf: &mut [u8]) -> usize {
+        self.uart.read(buf, 0).unwrap_or(0)
+    }
+
+    /// Non-blocking read from the native USB-C port. Mutes logs as soon as
+    /// protocol bytes arrive so console output can't corrupt frames.
+    pub fn read_usb(&self, buf: &mut [u8]) -> usize {
+        let n = usb_read(buf);
+        if n > 0 {
+            mute_logs();
+        }
+        n
+    }
+
+    /// Take buffered BLE NUS TX data, if any. The main loop sends it out as
+    /// GATT notifications.
+    pub fn take_ble_tx(&self) -> Option<Vec<u8, BLE_TX_BUFFER>> {
+        let mut buf = self.ble_tx.borrow_mut();
+        if buf.is_empty() {
+            None
+        } else {
+            let out = buf.clone();
+            buf.clear();
+            Some(out)
+        }
+    }
+}

@@ -1,0 +1,42 @@
+# === Heltec V4 LunarCore sdkconfig ===
+CONFIG_IDF_TARGET="esp32s3"
+
+# Primary console on UART0 (header pins); secondary console mirrors logs to
+# the native USB-Serial-JTAG port so `espflash monitor` shows output. Logs are
+# muted at runtime (see serialio.rs) while an app uses USB as a protocol
+# channel, so log text can't corrupt MeshCore/Meshtastic/RNode framing.
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_QUAD=y
+CONFIG_SPIRAM_SPEED=80
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_CACHE_WORKAROUND=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_SPI_MASTER_IN_IRAM=y
+CONFIG_GPIO_CTRL_FUNC_IN_IRAM=y
+
+# === NimBLE (stock buffer sizes; the exotic 2048-byte HCI buffers of older
+# configs exhausted internal RAM and made HCI init fail) ===
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=3
+CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
+CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
+CONFIG_BT_NIMBLE_GAP_DEVICE_NAME_MAX_LEN=32
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=8192
+
+CONFIG_ESP_TASK_WDT_EN=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=30
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=65536
+CONFIG_ADC_DISABLE_DAC=y
+
+# Partition table (128 KB NVS for Heltec V4)
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="/home/kali/Downloads/lunarcore-1.1.0/partitions.csv"
+
+# 1ms tick so tick-based millisecond timing (protocol idle resets, relay
+# jitter, display cadence) runs at the intended rate.
+CONFIG_FREERTOS_HZ=1000

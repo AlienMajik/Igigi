@@ -1,0 +1,1041 @@
+//! BLE transport for LunarCore.
+//!
+//! Exposes two GATT services simultaneously so all supported apps can connect:
+//!  - Nordic UART Service (NUS): used by MeshCore companion apps and RNode/Reticulum
+//!    BLE clients. Raw byte stream; protocol is auto-detected from the first bytes.
+//!  - Meshtastic service: toRadio / fromRadio / fromNum characteristics used by the
+//!    Meshtastic phone apps.
+//!
+//! All FFI goes through the bindgen NimBLE bindings in `esp_idf_sys` — no hand-rolled
+//! struct mirrors (mismatched ABIs were the cause of the historical StackError crashes).
+
+use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use critical_section::Mutex;
+use heapless::{Deque, Vec};
+
+pub const MAX_CONNECTIONS: usize = 3;
+pub const MAX_MTU: usize = 512;
+pub const MAX_ADV_DATA: usize = 31;
+pub const MAX_SCAN_RSP: usize = 31;
+pub const RX_BUFFER_SIZE: usize = 512;
+
+/// UUIDs in NimBLE little-endian byte order.
+pub mod nus {
+    // 6E400001-B5A3-F393-E0A9-E50E24DCCA9E
+    pub const SERVICE: [u8; 16] = [
+        0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0,
+        0x93, 0xf3, 0xa3, 0xb5, 0x01, 0x00, 0x40, 0x6e,
+    ];
+    // 6E400002 (RX: central writes to us)
+    pub const RX: [u8; 16] = [
+        0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0,
+        0x93, 0xf3, 0xa3, 0xb5, 0x02, 0x00, 0x40, 0x6e,
+    ];
+    // 6E400003 (TX: we notify the central)
+    pub const TX: [u8; 16] = [
+        0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0,
+        0x93, 0xf3, 0xa3, 0xb5, 0x03, 0x00, 0x40, 0x6e,
+    ];
+}
+
+pub mod meshtastic {
+    // 6BA1B218-15A8-461F-9FA8-5DCAE273EAFD
+    pub const SERVICE: [u8; 16] = [
+        0xfd, 0xea, 0x73, 0xe2, 0xca, 0x5d, 0xa8, 0x9f,
+        0x1f, 0x46, 0xa8, 0x15, 0x18, 0xb2, 0xa1, 0x6b,
+    ];
+    // 2C55E69E-4993-11ED-B878-0242AC120002 (fromRadio)
+    pub const FROM_RADIO: [u8; 16] = [
+        0x02, 0x00, 0x12, 0xac, 0x42, 0x02, 0x78, 0xb8,
+        0xed, 0x11, 0x93, 0x49, 0x9e, 0xe6, 0x55, 0x2c,
+    ];
+    // F75C76D2-129E-4DAD-A1DD-7866124401E7 (toRadio)
+    pub const TO_RADIO: [u8; 16] = [
+        0xe7, 0x01, 0x44, 0x12, 0x66, 0x78, 0xdd, 0xa1,
+        0xad, 0x4d, 0x9e, 0x12, 0xd2, 0x76, 0x5c, 0xf7,
+    ];
+    // ED9DA18C-A800-4F66-A670-AA7547E34453 (fromNum)
+    pub const FROM_NUM: [u8; 16] = [
+        0x53, 0x44, 0xe3, 0x47, 0x75, 0xaa, 0x70, 0xa6,
+        0x66, 0x4f, 0x00, 0xa8, 0x8c, 0xa1, 0x9d, 0xed,
+    ];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionState {
+    Connected,
+    Subscribed,
+    Encrypted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceType {
+    Nus,
+    Meshtastic,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BleError {
+    NotInitialized,
+    AlreadyInitialized,
+    NotConnected,
+    NotSubscribed,
+    MtuExceeded,
+    QueueFull,
+    InvalidHandle,
+    NotSynced,
+    StackError(i32),
+}
+
+#[derive(Debug, Clone)]
+pub enum BleEvent {
+    Connected { conn_handle: u16 },
+    Disconnected { conn_handle: u16, reason: i32 },
+    MtuExchange { conn_handle: u16, mtu: u16 },
+    Subscribed { conn_handle: u16, service: ServiceType },
+    Unsubscribed { conn_handle: u16, service: ServiceType },
+    DataReceived { conn_handle: u16, service: ServiceType, data: Vec<u8, RX_BUFFER_SIZE> },
+    EncryptionChanged { conn_handle: u16, encrypted: bool },
+}
+
+#[derive(Debug, Clone)]
+pub struct BleDataPacket {
+    pub conn_handle: u16,
+    pub service: ServiceType,
+    pub data: Vec<u8, RX_BUFFER_SIZE>,
+}
+
+pub struct BleConnection {
+    handle: u16,
+    state: ConnectionState,
+    service: ServiceType,
+    mtu: u16,
+    nus_tx_notify: bool,
+    mesh_from_radio_notify: bool,
+    mesh_from_num_notify: bool,
+    encrypted: bool,
+}
+
+impl BleConnection {
+    pub fn new(handle: u16) -> Self {
+        Self {
+            handle,
+            state: ConnectionState::Connected,
+            service: ServiceType::Unknown,
+            mtu: 23,
+            nus_tx_notify: false,
+            mesh_from_radio_notify: false,
+            mesh_from_num_notify: false,
+            encrypted: false,
+        }
+    }
+
+    pub fn is_subscribed(&self) -> bool {
+        match self.service {
+            ServiceType::Nus => self.nus_tx_notify,
+            ServiceType::Meshtastic => self.mesh_from_radio_notify,
+            ServiceType::Unknown => false,
+        }
+    }
+
+    pub fn max_payload(&self) -> usize {
+        (self.mtu as usize).saturating_sub(3)
+    }
+}
+
+static BLE_STATE: Mutex<RefCell<Option<BleState>>> = Mutex::new(RefCell::new(None));
+static EVENT_QUEUE: Mutex<RefCell<Deque<BleEvent, 16>>> = Mutex::new(RefCell::new(Deque::new()));
+static ADVERTISING: AtomicBool = AtomicBool::new(false);
+static SYNCED: AtomicBool = AtomicBool::new(false);
+static CONNECTION_COUNT: AtomicU16 = AtomicU16::new(0);
+
+// Characteristic value handles, filled in by the NimBLE stack during service
+// registration (via the val_handle out-pointers in the characteristic defs).
+static mut NUS_TX_VAL_HANDLE: u16 = 0;
+static mut NUS_RX_VAL_HANDLE: u16 = 0;
+static mut MESH_TO_RADIO_VAL_HANDLE: u16 = 0;
+static mut MESH_FROM_RADIO_VAL_HANDLE: u16 = 0;
+static mut MESH_FROM_NUM_VAL_HANDLE: u16 = 0;
+
+fn nus_tx_handle() -> u16 {
+    unsafe { core::ptr::addr_of!(NUS_TX_VAL_HANDLE).read_volatile() }
+}
+fn mesh_from_radio_handle() -> u16 {
+    unsafe { core::ptr::addr_of!(MESH_FROM_RADIO_VAL_HANDLE).read_volatile() }
+}
+fn mesh_from_num_handle() -> u16 {
+    unsafe { core::ptr::addr_of!(MESH_FROM_NUM_VAL_HANDLE).read_volatile() }
+}
+
+struct BleState {
+    connections: [Option<BleConnection>; MAX_CONNECTIONS],
+    device_name: [u8; 32],
+    device_name_len: usize,
+    from_radio_queue: Deque<Vec<u8, MAX_MTU>, 40>,
+}
+
+impl BleState {
+    fn new(name: &str) -> Self {
+        let mut device_name = [0u8; 32];
+        let name_bytes = name.as_bytes();
+        let len = core::cmp::min(name_bytes.len(), 31);
+        device_name[..len].copy_from_slice(&name_bytes[..len]);
+        Self {
+            connections: [None, None, None],
+            device_name,
+            device_name_len: len,
+            from_radio_queue: Deque::new(),
+        }
+    }
+
+    fn find_connection(&mut self, handle: u16) -> Option<&mut BleConnection> {
+        self.connections
+            .iter_mut()
+            .flatten()
+            .find(|c| c.handle == handle)
+    }
+
+    fn add_connection(&mut self, handle: u16) {
+        for slot in &mut self.connections {
+            if slot.is_none() {
+                *slot = Some(BleConnection::new(handle));
+                CONNECTION_COUNT.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+        }
+    }
+
+    fn remove_connection(&mut self, handle: u16) {
+        for slot in &mut self.connections {
+            if slot.as_ref().is_some_and(|c| c.handle == handle) {
+                *slot = None;
+                CONNECTION_COUNT.fetch_sub(1, Ordering::SeqCst);
+                return;
+            }
+        }
+    }
+
+    fn has_meshtastic_client(&self) -> bool {
+        self.connections
+            .iter()
+            .flatten()
+            .any(|c| c.service == ServiceType::Meshtastic)
+    }
+}
+
+pub struct BleManager {
+    initialized: bool,
+}
+
+impl BleManager {
+    pub const fn new() -> Self {
+        Self { initialized: false }
+    }
+
+    pub fn init(&mut self, device_name: &str) -> Result<(), BleError> {
+        if self.initialized {
+            return Err(BleError::AlreadyInitialized);
+        }
+        critical_section::with(|cs| {
+            BLE_STATE.borrow(cs).replace(Some(BleState::new(device_name)));
+        });
+        #[cfg(target_arch = "xtensa")]
+        unsafe {
+            self.init_nimble(device_name)?;
+        }
+        self.initialized = true;
+        Ok(())
+    }
+
+    #[cfg(target_arch = "xtensa")]
+    unsafe fn init_nimble(&self, device_name: &str) -> Result<(), BleError> {
+        use esp_idf_sys::*;
+
+        ::log::info!("[BLE] nimble_port_init...");
+        let rc = nimble_port_init();
+        if rc != 0 {
+            return Err(BleError::StackError(rc));
+        }
+
+        ble_hs_cfg.sync_cb = Some(on_sync);
+        ble_hs_cfg.reset_cb = Some(on_reset);
+
+        // Standard GAP + GATT services (device name, appearance, service-changed).
+        ::log::info!("[BLE] gap/gatt svc init...");
+        ble_svc_gap_init();
+        ble_svc_gatt_init();
+
+        ::log::info!("[BLE] registering LunarCore services...");
+        register_services()?;
+
+        let mut name_buf = [0u8; 32];
+        let len = device_name.as_bytes().len().min(31);
+        name_buf[..len].copy_from_slice(&device_name.as_bytes()[..len]);
+        let rc = ble_svc_gap_device_name_set(name_buf.as_ptr() as *const core::ffi::c_char);
+        if rc != 0 {
+            ::log::warn!("[BLE] device name set failed: {}", rc);
+        }
+
+        ::log::info!("[BLE] starting host task...");
+        nimble_port_freertos_init(Some(nimble_host_task));
+        ::log::info!("[BLE] host task started");
+        Ok(())
+    }
+
+    pub fn is_synced(&self) -> bool {
+        SYNCED.load(Ordering::SeqCst)
+    }
+
+    pub fn start_advertising(&mut self) -> Result<(), BleError> {
+        if !self.initialized {
+            return Err(BleError::NotInitialized);
+        }
+        if !SYNCED.load(Ordering::SeqCst) {
+            return Err(BleError::NotSynced);
+        }
+        #[cfg(target_arch = "xtensa")]
+        unsafe {
+            use esp_idf_sys::*;
+
+            let (adv_data, scan_rsp) = critical_section::with(|cs| {
+                let state = BLE_STATE.borrow(cs).borrow();
+                let name: heapless::String<32> = if let Some(s) = state.as_ref() {
+                    core::str::from_utf8(&s.device_name[..s.device_name_len])
+                        .unwrap_or("LunarCore")
+                        .try_into()
+                        .unwrap_or_default()
+                } else {
+                    "LunarCore".try_into().unwrap_or_default()
+                };
+                (build_adv_data(&name), build_scan_rsp(&name))
+            });
+
+            let rc = ble_gap_adv_set_data(adv_data.as_ptr(), adv_data.len() as i32);
+            if rc != 0 {
+                return Err(BleError::StackError(rc));
+            }
+            let rc = ble_gap_adv_rsp_set_data(scan_rsp.as_ptr(), scan_rsp.len() as i32);
+            if rc != 0 {
+                return Err(BleError::StackError(rc));
+            }
+
+            let mut adv_params: ble_gap_adv_params = core::mem::zeroed();
+            adv_params.conn_mode = BLE_GAP_CONN_MODE_UND as u8;
+            adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN as u8;
+            adv_params.itvl_min = 160; // 100ms
+            adv_params.itvl_max = 320; // 200ms
+            adv_params.channel_map = 0x07;
+
+            let rc = ble_gap_adv_start(
+                BLE_OWN_ADDR_PUBLIC as u8,
+                core::ptr::null(),
+                i32::MAX, // BLE_HS_FOREVER
+                &adv_params,
+                Some(gap_event_callback),
+                core::ptr::null_mut(),
+            );
+            if rc != 0 && rc != 2 {
+                // 2 == BLE_HS_EALREADY
+                return Err(BleError::StackError(rc));
+            }
+        }
+        ADVERTISING.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn stop_advertising(&mut self) -> Result<(), BleError> {
+        if !self.initialized {
+            return Err(BleError::NotInitialized);
+        }
+        #[cfg(target_arch = "xtensa")]
+        unsafe {
+            let rc = esp_idf_sys::ble_gap_adv_stop();
+            if rc != 0 && rc != 2 {
+                return Err(BleError::StackError(rc));
+            }
+        }
+        ADVERTISING.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn is_advertising(&self) -> bool {
+        ADVERTISING.load(Ordering::SeqCst)
+    }
+
+    pub fn connection_count(&self) -> u16 {
+        CONNECTION_COUNT.load(Ordering::SeqCst)
+    }
+
+    pub fn has_meshtastic_client(&self) -> bool {
+        if !self.initialized {
+            return false;
+        }
+        critical_section::with(|cs| {
+            BLE_STATE
+                .borrow(cs)
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| s.has_meshtastic_client())
+        })
+    }
+
+    /// Send `data` to every subscribed NUS client, chunked to each connection's MTU.
+    pub fn nus_broadcast(&self, data: &[u8]) -> usize {
+        if !self.initialized {
+            return 0;
+        }
+        // Snapshot targets inside the critical section, notify outside it: the
+        // NimBLE calls may block and must not run with interrupts disabled.
+        let mut targets: Vec<(u16, usize), MAX_CONNECTIONS> = Vec::new();
+        critical_section::with(|cs| {
+            if let Some(state) = BLE_STATE.borrow(cs).borrow().as_ref() {
+                for conn in state.connections.iter().flatten() {
+                    if conn.service == ServiceType::Nus && conn.nus_tx_notify {
+                        let _ = targets.push((conn.handle, conn.max_payload()));
+                    }
+                }
+            }
+        });
+        let handle = nus_tx_handle();
+        let mut sent = 0;
+        for (conn_handle, max_payload) in targets {
+            let chunk_size = max_payload.max(20);
+            let mut ok = true;
+            for chunk in data.chunks(chunk_size) {
+                if notify(conn_handle, handle, chunk).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                sent += 1;
+            }
+        }
+        sent
+    }
+
+    /// Send `data` to one NUS client, chunked to its MTU. Used for framed
+    /// protocols (MeshCore companion) where a specific connection is the target.
+    pub fn nus_send(&self, conn_handle: u16, data: &[u8]) -> usize {
+        if !self.initialized {
+            return 0;
+        }
+        let max_payload = critical_section::with(|cs| {
+            BLE_STATE.borrow(cs).borrow().as_ref().and_then(|state| {
+                state
+                    .connections
+                    .iter()
+                    .flatten()
+                    .find(|c| c.handle == conn_handle && c.nus_tx_notify)
+                    .map(|c| c.max_payload())
+            })
+        });
+        let Some(max_payload) = max_payload else {
+            return 0;
+        };
+        let handle = nus_tx_handle();
+        let chunk_size = max_payload.max(20);
+        for chunk in data.chunks(chunk_size) {
+            if notify(conn_handle, handle, chunk).is_err() {
+                return 0;
+            }
+        }
+        data.len()
+    }
+
+    /// Queue a Meshtastic fromRadio payload for BLE clients (delivered via read
+    /// of the fromRadio characteristic after a fromNum notification).
+    pub fn queue_from_radio(&self, data: &[u8]) -> Result<(), BleError> {
+        if !self.initialized {
+            return Err(BleError::NotInitialized);
+        }
+        if data.len() > MAX_MTU {
+            return Err(BleError::MtuExceeded);
+        }
+        critical_section::with(|cs| {
+            let mut state = BLE_STATE.borrow(cs).borrow_mut();
+            let state = state.as_mut().ok_or(BleError::NotInitialized)?;
+            let mut vec: Vec<u8, MAX_MTU> = Vec::new();
+            vec.extend_from_slice(data).map_err(|_| BleError::MtuExceeded)?;
+            state
+                .from_radio_queue
+                .push_back(vec)
+                .map_err(|_| BleError::QueueFull)?;
+            Ok(())
+        })
+    }
+
+    pub fn clear_from_radio_queue(&self) {
+        if !self.initialized {
+            return;
+        }
+        critical_section::with(|cs| {
+            if let Some(state) = BLE_STATE.borrow(cs).borrow_mut().as_mut() {
+                state.from_radio_queue.clear();
+            }
+        });
+    }
+
+    /// Notify Meshtastic clients that new fromRadio data is available.
+    pub fn notify_from_num(&self, counter: u32) -> Result<usize, BleError> {
+        if !self.initialized {
+            return Err(BleError::NotInitialized);
+        }
+        let mut targets: Vec<u16, MAX_CONNECTIONS> = Vec::new();
+        critical_section::with(|cs| {
+            if let Some(state) = BLE_STATE.borrow(cs).borrow().as_ref() {
+                for conn in state.connections.iter().flatten() {
+                    if conn.mesh_from_num_notify {
+                        let _ = targets.push(conn.handle);
+                    }
+                }
+            }
+        });
+        let handle = mesh_from_num_handle();
+        let bytes = counter.to_le_bytes();
+        let mut sent = 0;
+        for conn_handle in targets {
+            if notify(conn_handle, handle, &bytes).is_ok() {
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    }
+
+    pub fn poll_event(&self) -> Option<BleEvent> {
+        critical_section::with(|cs| EVENT_QUEUE.borrow(cs).borrow_mut().pop_front())
+    }
+
+    pub fn read(&self) -> Option<Vec<u8, RX_BUFFER_SIZE>> {
+        self.read_with_service().map(|packet| packet.data)
+    }
+
+    /// Pull the next received-data event out of the event queue, preserving the
+    /// relative order of the remaining events.
+    pub fn read_with_service(&self) -> Option<BleDataPacket> {
+        if !self.initialized {
+            return None;
+        }
+        critical_section::with(|cs| {
+            let mut queue = EVENT_QUEUE.borrow(cs).borrow_mut();
+            let has_data = queue
+                .iter()
+                .any(|e| matches!(e, BleEvent::DataReceived { .. }));
+            if !has_data {
+                return None;
+            }
+            let mut temp: Deque<BleEvent, 16> = Deque::new();
+            let mut result = None;
+            while let Some(event) = queue.pop_front() {
+                if result.is_none() {
+                    if let BleEvent::DataReceived { conn_handle, service, data } = event {
+                        result = Some(BleDataPacket { conn_handle, service, data });
+                        continue;
+                    }
+                }
+                let _ = temp.push_back(event);
+            }
+            while let Some(event) = temp.pop_front() {
+                let _ = queue.push_back(event);
+            }
+            result
+        })
+    }
+
+    pub fn disconnect(&self, conn_handle: u16) -> Result<(), BleError> {
+        if !self.initialized {
+            return Err(BleError::NotInitialized);
+        }
+        #[cfg(target_arch = "xtensa")]
+        unsafe {
+            const BLE_ERR_REM_USER_CONN_TERM: u8 = 0x13;
+            let rc = esp_idf_sys::ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+            if rc != 0 {
+                return Err(BleError::StackError(rc));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for BleManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Send a notification on a characteristic. Must NOT be called from within a
+/// critical section.
+fn notify(conn_handle: u16, chr_val_handle: u16, data: &[u8]) -> Result<(), BleError> {
+    if chr_val_handle == 0 {
+        return Err(BleError::InvalidHandle);
+    }
+    #[cfg(target_arch = "xtensa")]
+    unsafe {
+        use esp_idf_sys::*;
+        let om = ble_hs_mbuf_from_flat(data.as_ptr() as *const core::ffi::c_void, data.len() as u16);
+        if om.is_null() {
+            return Err(BleError::QueueFull);
+        }
+        let rc = ble_gatts_notify_custom(conn_handle, chr_val_handle, om);
+        if rc != 0 {
+            return Err(BleError::StackError(rc));
+        }
+    }
+    #[cfg(not(target_arch = "xtensa"))]
+    let _ = (conn_handle, data);
+    Ok(())
+}
+
+// ============================ NimBLE glue (device only) ============================
+
+#[cfg(target_arch = "xtensa")]
+mod nimble_glue {
+    use super::*;
+    use core::mem::MaybeUninit;
+    use esp_idf_sys::*;
+
+    const fn uuid128(value: [u8; 16]) -> ble_uuid128_t {
+        ble_uuid128_t {
+            u: ble_uuid_t {
+                type_: BLE_UUID_TYPE_128 as u8,
+            },
+            value,
+        }
+    }
+
+    static NUS_SVC_UUID: ble_uuid128_t = uuid128(nus::SERVICE);
+    static NUS_RX_UUID: ble_uuid128_t = uuid128(nus::RX);
+    static NUS_TX_UUID: ble_uuid128_t = uuid128(nus::TX);
+    static MESH_SVC_UUID: ble_uuid128_t = uuid128(meshtastic::SERVICE);
+    static MESH_TO_RADIO_UUID: ble_uuid128_t = uuid128(meshtastic::TO_RADIO);
+    static MESH_FROM_RADIO_UUID: ble_uuid128_t = uuid128(meshtastic::FROM_RADIO);
+    static MESH_FROM_NUM_UUID: ble_uuid128_t = uuid128(meshtastic::FROM_NUM);
+
+    // NimBLE keeps pointers to these tables for the lifetime of the stack, so they
+    // must live in statics. They contain raw pointers (val_handle out-params), so
+    // they are built at runtime inside register_services().
+    static mut NUS_CHRS: MaybeUninit<[ble_gatt_chr_def; 3]> = MaybeUninit::uninit();
+    static mut MESH_CHRS: MaybeUninit<[ble_gatt_chr_def; 4]> = MaybeUninit::uninit();
+    static mut SVC_DEFS: MaybeUninit<[ble_gatt_svc_def; 3]> = MaybeUninit::uninit();
+
+    pub unsafe fn register_services() -> Result<(), BleError> {
+        let nus_chrs = &mut *core::ptr::addr_of_mut!(NUS_CHRS);
+        nus_chrs.write([
+            ble_gatt_chr_def {
+                uuid: &NUS_RX_UUID.u,
+                access_cb: Some(nus_access_cb),
+                arg: core::ptr::null_mut(),
+                descriptors: core::ptr::null_mut(),
+                flags: (BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP) as ble_gatt_chr_flags,
+                min_key_size: 0,
+                val_handle: core::ptr::addr_of_mut!(NUS_RX_VAL_HANDLE),
+                cpfd: core::ptr::null_mut(),
+            },
+            ble_gatt_chr_def {
+                uuid: &NUS_TX_UUID.u,
+                access_cb: Some(nus_access_cb),
+                arg: core::ptr::null_mut(),
+                descriptors: core::ptr::null_mut(),
+                flags: BLE_GATT_CHR_F_NOTIFY as ble_gatt_chr_flags,
+                min_key_size: 0,
+                val_handle: core::ptr::addr_of_mut!(NUS_TX_VAL_HANDLE),
+                cpfd: core::ptr::null_mut(),
+            },
+            core::mem::zeroed(), // terminator
+        ]);
+
+        let mesh_chrs = &mut *core::ptr::addr_of_mut!(MESH_CHRS);
+        mesh_chrs.write([
+            ble_gatt_chr_def {
+                uuid: &MESH_TO_RADIO_UUID.u,
+                access_cb: Some(mesh_to_radio_cb),
+                arg: core::ptr::null_mut(),
+                descriptors: core::ptr::null_mut(),
+                flags: (BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP) as ble_gatt_chr_flags,
+                min_key_size: 0,
+                val_handle: core::ptr::addr_of_mut!(MESH_TO_RADIO_VAL_HANDLE),
+                cpfd: core::ptr::null_mut(),
+            },
+            ble_gatt_chr_def {
+                uuid: &MESH_FROM_RADIO_UUID.u,
+                access_cb: Some(mesh_from_radio_cb),
+                arg: core::ptr::null_mut(),
+                descriptors: core::ptr::null_mut(),
+                flags: (BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY) as ble_gatt_chr_flags,
+                min_key_size: 0,
+                val_handle: core::ptr::addr_of_mut!(MESH_FROM_RADIO_VAL_HANDLE),
+                cpfd: core::ptr::null_mut(),
+            },
+            ble_gatt_chr_def {
+                uuid: &MESH_FROM_NUM_UUID.u,
+                access_cb: Some(mesh_from_num_cb),
+                arg: core::ptr::null_mut(),
+                descriptors: core::ptr::null_mut(),
+                flags: (BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY) as ble_gatt_chr_flags,
+                min_key_size: 0,
+                val_handle: core::ptr::addr_of_mut!(MESH_FROM_NUM_VAL_HANDLE),
+                cpfd: core::ptr::null_mut(),
+            },
+            core::mem::zeroed(), // terminator
+        ]);
+
+        let svcs = &mut *core::ptr::addr_of_mut!(SVC_DEFS);
+        svcs.write([
+            ble_gatt_svc_def {
+                type_: BLE_GATT_SVC_TYPE_PRIMARY as u8,
+                uuid: &NUS_SVC_UUID.u,
+                includes: core::ptr::null_mut(),
+                characteristics: nus_chrs.as_ptr() as *const ble_gatt_chr_def,
+            },
+            ble_gatt_svc_def {
+                type_: BLE_GATT_SVC_TYPE_PRIMARY as u8,
+                uuid: &MESH_SVC_UUID.u,
+                includes: core::ptr::null_mut(),
+                characteristics: mesh_chrs.as_ptr() as *const ble_gatt_chr_def,
+            },
+            core::mem::zeroed(), // terminator
+        ]);
+
+        let defs = svcs.as_ptr() as *const ble_gatt_svc_def;
+        let rc = ble_gatts_count_cfg(defs);
+        if rc != 0 {
+            return Err(BleError::StackError(rc));
+        }
+        let rc = ble_gatts_add_svcs(defs);
+        if rc != 0 {
+            return Err(BleError::StackError(rc));
+        }
+        Ok(())
+    }
+
+    pub unsafe extern "C" fn nimble_host_task(_arg: *mut core::ffi::c_void) {
+        nimble_port_run();
+        nimble_port_freertos_deinit();
+    }
+
+    pub unsafe extern "C" fn on_sync() {
+        SYNCED.store(true, Ordering::SeqCst);
+        ::log::info!("[BLE] Host/controller synced");
+    }
+
+    pub unsafe extern "C" fn on_reset(reason: core::ffi::c_int) {
+        ::log::warn!("[BLE] NimBLE reset: {}", reason);
+        SYNCED.store(false, Ordering::SeqCst);
+        ADVERTISING.store(false, Ordering::SeqCst);
+        CONNECTION_COUNT.store(0, Ordering::SeqCst);
+    }
+
+    unsafe fn mbuf_to_vec(om: *const os_mbuf) -> Vec<u8, RX_BUFFER_SIZE> {
+        let mut data: Vec<u8, RX_BUFFER_SIZE> = Vec::new();
+        let mut cur = om;
+        while !cur.is_null() {
+            let m = &*cur;
+            if !m.om_data.is_null() && m.om_len > 0 {
+                let slice = core::slice::from_raw_parts(m.om_data as *const u8, m.om_len as usize);
+                let _ = data.extend_from_slice(slice);
+            }
+            cur = m.om_next.sle_next;
+        }
+        data
+    }
+
+    fn push_event(event: BleEvent) {
+        critical_section::with(|cs| {
+            let mut q = EVENT_QUEUE.borrow(cs).borrow_mut();
+            if q.is_full() {
+                let _ = q.pop_front();
+            }
+            let _ = q.push_back(event);
+        });
+    }
+
+    pub unsafe extern "C" fn gap_event_callback(
+        event: *mut ble_gap_event,
+        _arg: *mut core::ffi::c_void,
+    ) -> core::ffi::c_int {
+        let event = &*event;
+        match event.type_ as u32 {
+            BLE_GAP_EVENT_CONNECT => {
+                let connect = event.__bindgen_anon_1.connect;
+                // Advertising stops on connect regardless of the outcome here;
+                // the main loop restarts it while slots remain.
+                ADVERTISING.store(false, Ordering::SeqCst);
+                if connect.status == 0 {
+                    critical_section::with(|cs| {
+                        if let Some(state) = BLE_STATE.borrow(cs).borrow_mut().as_mut() {
+                            state.add_connection(connect.conn_handle);
+                        }
+                    });
+                    push_event(BleEvent::Connected { conn_handle: connect.conn_handle });
+                    ::log::info!("[BLE] Connected (handle {})", connect.conn_handle);
+                }
+            }
+            BLE_GAP_EVENT_DISCONNECT => {
+                let disconnect = event.__bindgen_anon_1.disconnect;
+                let conn_handle = disconnect.conn.conn_handle;
+                critical_section::with(|cs| {
+                    if let Some(state) = BLE_STATE.borrow(cs).borrow_mut().as_mut() {
+                        state.remove_connection(conn_handle);
+                    }
+                });
+                push_event(BleEvent::Disconnected { conn_handle, reason: disconnect.reason });
+                ::log::info!("[BLE] Disconnected (handle {}, reason {})", conn_handle, disconnect.reason);
+            }
+            BLE_GAP_EVENT_MTU => {
+                let mtu_event = event.__bindgen_anon_1.mtu;
+                critical_section::with(|cs| {
+                    if let Some(state) = BLE_STATE.borrow(cs).borrow_mut().as_mut() {
+                        if let Some(conn) = state.find_connection(mtu_event.conn_handle) {
+                            conn.mtu = mtu_event.value;
+                        }
+                    }
+                });
+                push_event(BleEvent::MtuExchange {
+                    conn_handle: mtu_event.conn_handle,
+                    mtu: mtu_event.value,
+                });
+            }
+            BLE_GAP_EVENT_SUBSCRIBE => {
+                let subscribe = event.__bindgen_anon_1.subscribe;
+                let conn_handle = subscribe.conn_handle;
+                let attr_handle = subscribe.attr_handle;
+                let notify_on = subscribe.cur_notify() != 0;
+                let nus_tx = nus_tx_handle();
+                let from_radio = mesh_from_radio_handle();
+                let from_num = mesh_from_num_handle();
+                let mut service = ServiceType::Unknown;
+                critical_section::with(|cs| {
+                    if let Some(state) = BLE_STATE.borrow(cs).borrow_mut().as_mut() {
+                        if let Some(conn) = state.find_connection(conn_handle) {
+                            if attr_handle == nus_tx && nus_tx != 0 {
+                                conn.nus_tx_notify = notify_on;
+                                conn.service = ServiceType::Nus;
+                                service = ServiceType::Nus;
+                            } else if attr_handle == from_radio && from_radio != 0 {
+                                conn.mesh_from_radio_notify = notify_on;
+                                conn.service = ServiceType::Meshtastic;
+                                service = ServiceType::Meshtastic;
+                            } else if attr_handle == from_num && from_num != 0 {
+                                conn.mesh_from_num_notify = notify_on;
+                                conn.service = ServiceType::Meshtastic;
+                                service = ServiceType::Meshtastic;
+                            }
+                            if notify_on {
+                                conn.state = ConnectionState::Subscribed;
+                            }
+                        }
+                    }
+                });
+                if service != ServiceType::Unknown {
+                    ::log::info!(
+                        "[BLE] {:?} {} (handle {})",
+                        service,
+                        if notify_on { "subscribed" } else { "unsubscribed" },
+                        conn_handle
+                    );
+                    if notify_on {
+                        push_event(BleEvent::Subscribed { conn_handle, service });
+                    } else {
+                        push_event(BleEvent::Unsubscribed { conn_handle, service });
+                    }
+                }
+            }
+            BLE_GAP_EVENT_ENC_CHANGE => {
+                let enc = event.__bindgen_anon_1.enc_change;
+                let encrypted = enc.status == 0;
+                critical_section::with(|cs| {
+                    if let Some(state) = BLE_STATE.borrow(cs).borrow_mut().as_mut() {
+                        if let Some(conn) = state.find_connection(enc.conn_handle) {
+                            conn.encrypted = encrypted;
+                            if encrypted {
+                                conn.state = ConnectionState::Encrypted;
+                            }
+                        }
+                    }
+                });
+                push_event(BleEvent::EncryptionChanged { conn_handle: enc.conn_handle, encrypted });
+            }
+            _ => {}
+        }
+        0
+    }
+
+    unsafe extern "C" fn nus_access_cb(
+        conn_handle: u16,
+        _attr_handle: u16,
+        ctxt: *mut ble_gatt_access_ctxt,
+        _arg: *mut core::ffi::c_void,
+    ) -> core::ffi::c_int {
+        let ctxt = &*ctxt;
+        if ctxt.op as u32 == BLE_GATT_ACCESS_OP_WRITE_CHR {
+            let data = mbuf_to_vec(ctxt.om);
+            critical_section::with(|cs| {
+                if let Some(state) = BLE_STATE.borrow(cs).borrow_mut().as_mut() {
+                    if let Some(conn) = state.find_connection(conn_handle) {
+                        conn.service = ServiceType::Nus;
+                    }
+                }
+            });
+            push_event(BleEvent::DataReceived {
+                conn_handle,
+                service: ServiceType::Nus,
+                data,
+            });
+        }
+        0
+    }
+
+    unsafe extern "C" fn mesh_to_radio_cb(
+        conn_handle: u16,
+        _attr_handle: u16,
+        ctxt: *mut ble_gatt_access_ctxt,
+        _arg: *mut core::ffi::c_void,
+    ) -> core::ffi::c_int {
+        let ctxt = &*ctxt;
+        if ctxt.op as u32 == BLE_GATT_ACCESS_OP_WRITE_CHR {
+            let data = mbuf_to_vec(ctxt.om);
+            critical_section::with(|cs| {
+                if let Some(state) = BLE_STATE.borrow(cs).borrow_mut().as_mut() {
+                    if let Some(conn) = state.find_connection(conn_handle) {
+                        conn.service = ServiceType::Meshtastic;
+                    }
+                }
+            });
+            push_event(BleEvent::DataReceived {
+                conn_handle,
+                service: ServiceType::Meshtastic,
+                data,
+            });
+        }
+        0
+    }
+
+    unsafe extern "C" fn mesh_from_radio_cb(
+        _conn_handle: u16,
+        _attr_handle: u16,
+        ctxt: *mut ble_gatt_access_ctxt,
+        _arg: *mut core::ffi::c_void,
+    ) -> core::ffi::c_int {
+        let ctxt = &*ctxt;
+        if ctxt.op as u32 == BLE_GATT_ACCESS_OP_READ_CHR {
+            let data = critical_section::with(|cs| {
+                BLE_STATE
+                    .borrow(cs)
+                    .borrow_mut()
+                    .as_mut()
+                    .and_then(|s| s.from_radio_queue.pop_front())
+            });
+            if let Some(data) = data {
+                let rc = os_mbuf_append(ctxt.om, data.as_ptr() as *const core::ffi::c_void, data.len() as u16);
+                if rc != 0 {
+                    return BLE_ATT_ERR_INSUFFICIENT_RES as core::ffi::c_int;
+                }
+            }
+            // Empty read (no data queued) is valid: it signals end-of-queue.
+        }
+        0
+    }
+
+    unsafe extern "C" fn mesh_from_num_cb(
+        _conn_handle: u16,
+        _attr_handle: u16,
+        ctxt: *mut ble_gatt_access_ctxt,
+        _arg: *mut core::ffi::c_void,
+    ) -> core::ffi::c_int {
+        let ctxt = &*ctxt;
+        if ctxt.op as u32 == BLE_GATT_ACCESS_OP_READ_CHR {
+            let zero: [u8; 4] = [0; 4];
+            let _ = os_mbuf_append(ctxt.om, zero.as_ptr() as *const core::ffi::c_void, 4);
+        }
+        0
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+use nimble_glue::{gap_event_callback, nimble_host_task, on_reset, on_sync, register_services};
+
+// =============================== Advertising payloads ===============================
+
+/// Advertisement: flags + Meshtastic 128-bit service UUID (needed for the
+/// Meshtastic phone apps' scan filter). 3 + 18 = 21 bytes.
+pub fn build_adv_data(_name: &str) -> Vec<u8, MAX_ADV_DATA> {
+    let mut data: Vec<u8, MAX_ADV_DATA> = Vec::new();
+    // Flags: LE General Discoverable, BR/EDR not supported
+    let _ = data.push(0x02);
+    let _ = data.push(0x01);
+    let _ = data.push(0x06);
+    // Incomplete list of 128-bit service UUIDs: Meshtastic
+    let _ = data.push(17);
+    let _ = data.push(0x06);
+    for &b in &meshtastic::SERVICE {
+        let _ = data.push(b);
+    }
+    data
+}
+
+/// Scan response: NUS 128-bit UUID + complete local name. 18 + (2+n) bytes.
+pub fn build_scan_rsp(name: &str) -> Vec<u8, MAX_SCAN_RSP> {
+    let mut data: Vec<u8, MAX_SCAN_RSP> = Vec::new();
+    // Incomplete list of 128-bit service UUIDs: NUS
+    let _ = data.push(17);
+    let _ = data.push(0x06);
+    for &b in &nus::SERVICE {
+        let _ = data.push(b);
+    }
+    let name_bytes = name.as_bytes();
+    let max_name = MAX_SCAN_RSP - data.len() - 2;
+    let name_len = core::cmp::min(name_bytes.len(), max_name);
+    if name_len > 0 {
+        let _ = data.push((name_len + 1) as u8);
+        let _ = data.push(if name_len == name_bytes.len() { 0x09 } else { 0x08 });
+        for &b in &name_bytes[..name_len] {
+            let _ = data.push(b);
+        }
+    }
+    data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_nus_uuids() {
+        assert_eq!(nus::SERVICE[12], 0x01);
+        assert_eq!(nus::RX[12], 0x02);
+        assert_eq!(nus::TX[12], 0x03);
+    }
+
+    #[test]
+    fn test_adv_data_builder() {
+        let data = build_adv_data("LunarCore");
+        assert!(data.len() <= MAX_ADV_DATA);
+        assert_eq!(data[0], 0x02);
+        assert_eq!(data[1], 0x01);
+        assert_eq!(data[2], 0x06);
+        // Meshtastic service UUID present
+        assert_eq!(data[3], 17);
+        assert_eq!(data[4], 0x06);
+    }
+
+    #[test]
+    fn test_scan_rsp_builder() {
+        let data = build_scan_rsp("LunarCore");
+        assert!(data.len() <= MAX_SCAN_RSP);
+        assert_eq!(data[0], 17);
+        assert_eq!(data[1], 0x06);
+        assert_eq!(&data[2..18], &nus::SERVICE);
+    }
+
+    #[test]
+    fn test_connection() {
+        let conn = BleConnection::new(1);
+        assert_eq!(conn.handle, 1);
+        assert_eq!(conn.state, ConnectionState::Connected);
+        assert_eq!(conn.mtu, 23);
+        assert_eq!(conn.max_payload(), 20);
+    }
+}
