@@ -1,0 +1,15 @@
+# Host-side known-answer tests for the crypto in ../src/crypto.
+#
+# The firmware crate can only be built for xtensa-esp32s3-espidf, so `cargo test`
+# cannot run there -- which is why the RFC vectors in ed25519.rs / x25519.rs sat
+# broken and unnoticed. This crate compiles those same source files for the host
+# (via #[path], not copies) so the vectors actually run:
+#
+#     cd crypto-kat && cargo test
+[package]
+name = "crypto-kat"
+version = "0.1.0"
+edition = "2021"
+
+[profile.release]
+opt-level = 3

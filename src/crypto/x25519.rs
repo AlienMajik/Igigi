@@ -31,7 +31,7 @@ impl Fe {
         h[6] = (load_4(&bytes[19..23]) >> 1) & 0x3ffffff;
         h[7] = (load_4(&bytes[22..26]) >> 3) & 0x1ffffff;
         h[8] = (load_4(&bytes[25..29]) >> 4) & 0x3ffffff;
-        h[9] = (load_3(&bytes[28..31]) >> 6) & 0x1ffffff;
+        h[9] = (load_4(&bytes[28..32]) >> 6) & 0x1ffffff;
 
         Fe(h)
     }
@@ -159,27 +159,27 @@ impl Fe {
         let f = &self.0;
         let g = &rhs.0;
 
-        let f0 = f[0] as i128;
-        let f1 = f[1] as i128;
-        let f2 = f[2] as i128;
-        let f3 = f[3] as i128;
-        let f4 = f[4] as i128;
-        let f5 = f[5] as i128;
-        let f6 = f[6] as i128;
-        let f7 = f[7] as i128;
-        let f8 = f[8] as i128;
-        let f9 = f[9] as i128;
+        let f0 = f[0] as i64;
+        let f1 = f[1] as i64;
+        let f2 = f[2] as i64;
+        let f3 = f[3] as i64;
+        let f4 = f[4] as i64;
+        let f5 = f[5] as i64;
+        let f6 = f[6] as i64;
+        let f7 = f[7] as i64;
+        let f8 = f[8] as i64;
+        let f9 = f[9] as i64;
 
-        let g0 = g[0] as i128;
-        let g1 = g[1] as i128;
-        let g2 = g[2] as i128;
-        let g3 = g[3] as i128;
-        let g4 = g[4] as i128;
-        let g5 = g[5] as i128;
-        let g6 = g[6] as i128;
-        let g7 = g[7] as i128;
-        let g8 = g[8] as i128;
-        let g9 = g[9] as i128;
+        let g0 = g[0] as i64;
+        let g1 = g[1] as i64;
+        let g2 = g[2] as i64;
+        let g3 = g[3] as i64;
+        let g4 = g[4] as i64;
+        let g5 = g[5] as i64;
+        let g6 = g[6] as i64;
+        let g7 = g[7] as i64;
+        let g8 = g[8] as i64;
+        let g9 = g[9] as i64;
 
         let g1_19 = 19 * g1;
         let g2_19 = 19 * g2;
@@ -218,9 +218,9 @@ impl Fe {
 
 
     fn mul121666(&self) -> Fe {
-        let mut h = [0i128; 10];
+        let mut h = [0i64; 10];
         for i in 0..10 {
-            h[i] = (self.0[i] as i128) * 121666;
+            h[i] = (self.0[i] as i64) * 121666;
         }
         carry_mul(h)
     }
@@ -302,7 +302,7 @@ fn load_3(s: &[u8]) -> i64 {
 }
 
 
-fn carry_mul(h: [i128; 10]) -> Fe {
+fn carry_mul(h: [i64; 10]) -> Fe {
     let mut out = [0i64; 10];
 
     let mut carry = (h[0] + (1 << 25)) >> 26;
@@ -345,7 +345,7 @@ fn carry_mul(h: [i128; 10]) -> Fe {
     out[9] = (h9 - (carry << 25)) as i64;
     out[0] += (carry * 19) as i64;
 
-    carry = (out[0] as i128 + (1 << 25)) >> 26;
+    carry = (out[0] as i64 + (1 << 25)) >> 26;
     out[0] -= (carry << 26) as i64;
     out[1] += carry as i64;
 
@@ -393,7 +393,7 @@ pub fn x25519(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
         x_3 = sum.square();
         z_3 = x_1.mul(&diff.square());
         x_2 = aa.mul(&bb);
-        z_2 = e.mul(&aa.add(&e.mul121666()));
+        z_2 = e.mul(&bb.add(&e.mul121666()));
     }
 
     Fe::cswap(&mut x_2, &mut x_3, swap);

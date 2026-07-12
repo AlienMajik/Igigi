@@ -180,15 +180,15 @@ impl Fe {
         let f = &self.0;
         let g = &rhs.0;
 
-        let f0 = f[0] as i128; let f1 = f[1] as i128; let f2 = f[2] as i128;
-        let f3 = f[3] as i128; let f4 = f[4] as i128; let f5 = f[5] as i128;
-        let f6 = f[6] as i128; let f7 = f[7] as i128; let f8 = f[8] as i128;
-        let f9 = f[9] as i128;
+        let f0 = f[0] as i64; let f1 = f[1] as i64; let f2 = f[2] as i64;
+        let f3 = f[3] as i64; let f4 = f[4] as i64; let f5 = f[5] as i64;
+        let f6 = f[6] as i64; let f7 = f[7] as i64; let f8 = f[8] as i64;
+        let f9 = f[9] as i64;
 
-        let g0 = g[0] as i128; let g1 = g[1] as i128; let g2 = g[2] as i128;
-        let g3 = g[3] as i128; let g4 = g[4] as i128; let g5 = g[5] as i128;
-        let g6 = g[6] as i128; let g7 = g[7] as i128; let g8 = g[8] as i128;
-        let g9 = g[9] as i128;
+        let g0 = g[0] as i64; let g1 = g[1] as i64; let g2 = g[2] as i64;
+        let g3 = g[3] as i64; let g4 = g[4] as i64; let g5 = g[5] as i64;
+        let g6 = g[6] as i64; let g7 = g[7] as i64; let g8 = g[8] as i64;
+        let g9 = g[9] as i64;
 
         let g1_19 = 19 * g1; let g2_19 = 19 * g2; let g3_19 = 19 * g3;
         let g4_19 = 19 * g4; let g5_19 = 19 * g5; let g6_19 = 19 * g6;
@@ -313,7 +313,7 @@ fn load_3(s: &[u8]) -> i64 {
     (s[0] as i64) | ((s[1] as i64) << 8) | ((s[2] as i64) << 16)
 }
 
-fn carry_mul(h: [i128; 10]) -> Fe {
+fn carry_mul(h: [i64; 10]) -> Fe {
     let mut out = [0i64; 10];
     let mut carry = (h[0] + (1 << 25)) >> 26;
     out[0] = (h[0] - (carry << 26)) as i64;
@@ -345,7 +345,7 @@ fn carry_mul(h: [i128; 10]) -> Fe {
     carry = (h9 + (1 << 24)) >> 25;
     out[9] = (h9 - (carry << 25)) as i64;
     out[0] += (carry * 19) as i64;
-    carry = (out[0] as i128 + (1 << 25)) >> 26;
+    carry = (out[0] as i64 + (1 << 25)) >> 26;
     out[0] -= (carry << 26) as i64;
     out[1] += carry as i64;
     Fe(out)
@@ -448,11 +448,6 @@ impl ExtendedPoint {
 
 
         for i in (0..256).rev() {
-
-
-            if i % 4 == 0 {
-                unsafe { esp_idf_sys::vTaskDelay(1); }
-            }
 
             let byte_idx = i / 8;
             let bit_idx = i % 8;
@@ -628,18 +623,118 @@ impl Ed25519 {
 }
 
 
-const L: [i64; 12] = [
-    0x1cf5d3ed, 0x009318d2, 0x1de73596, 0x1df3bd45,
-    0x0000014d, 0x00000000, 0x00000000, 0x00000000,
-    0x00000000, 0x00000000, 0x00000000, 0x00200000,
-];
+// Scalar arithmetic mod L, where L = 2^252 + 27742317777372353535851937790883648493
+// is the order of the Ed25519 base-point group.
+//
+// Scalars are held as 24 signed 21-bit limbs (little-endian). Reduction uses
+// 2^252 = MU (mod L), so a limb at position k >= 12 folds down into limbs
+// k-12 ..= k-7 scaled by MU. This is the ref10 sequence; the interleaved carry
+// rounds keep every intermediate inside i64.
+const MU: [i64; 6] = [666643, 470296, 654183, -997805, 136657, -683901];
 
+/// Fold limb `k` (k >= 12) down into the low limbs, then zero it.
+#[inline(always)]
+fn sc_fold(s: &mut [i64; 24], k: usize) {
+    let q = s[k];
+    s[k - 12] += q * MU[0];
+    s[k - 11] += q * MU[1];
+    s[k - 10] += q * MU[2];
+    s[k - 9] += q * MU[3];
+    s[k - 8] += q * MU[4];
+    s[k - 7] += q * MU[5];
+    s[k] = 0;
+}
 
+/// Rounding carry: recentres limb `k` into [-2^20, 2^20).
+#[inline(always)]
+fn sc_carry_round(s: &mut [i64; 24], k: usize) {
+    let c = (s[k] + (1 << 20)) >> 21;
+    s[k + 1] += c;
+    s[k] -= c << 21;
+}
+
+/// Floor carry: normalises limb `k` into [0, 2^21).
+#[inline(always)]
+fn sc_carry_floor(s: &mut [i64; 24], k: usize) {
+    let c = s[k] >> 21;
+    s[k + 1] += c;
+    s[k] -= c << 21;
+}
+
+/// Reduce limbs 12..24 into 0..12, leaving a canonical value < L in s[0..12].
+fn sc_reduce_tail(s: &mut [i64; 24]) {
+    for k in (18..24).rev() {
+        sc_fold(s, k);
+    }
+    for k in [6, 8, 10, 12, 14, 16] {
+        sc_carry_round(s, k);
+    }
+    for k in [7, 9, 11, 13, 15] {
+        sc_carry_round(s, k);
+    }
+
+    for k in (12..18).rev() {
+        sc_fold(s, k);
+    }
+    for k in [0, 2, 4, 6, 8, 10] {
+        sc_carry_round(s, k);
+    }
+    for k in [1, 3, 5, 7, 9, 11] {
+        sc_carry_round(s, k);
+    }
+
+    // The carry out of limb 11 can re-populate limb 12; fold it away twice.
+    sc_fold(s, 12);
+    for k in 0..12 {
+        sc_carry_floor(s, k);
+    }
+    sc_fold(s, 12);
+    for k in 0..11 {
+        sc_carry_floor(s, k);
+    }
+}
+
+/// Pack 12 little-endian 21-bit limbs into 32 bytes.
+fn sc_pack(s: &[i64; 24]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    out[0] = s[0] as u8;
+    out[1] = (s[0] >> 8) as u8;
+    out[2] = ((s[0] >> 16) | (s[1] << 5)) as u8;
+    out[3] = (s[1] >> 3) as u8;
+    out[4] = (s[1] >> 11) as u8;
+    out[5] = ((s[1] >> 19) | (s[2] << 2)) as u8;
+    out[6] = (s[2] >> 6) as u8;
+    out[7] = ((s[2] >> 14) | (s[3] << 7)) as u8;
+    out[8] = (s[3] >> 1) as u8;
+    out[9] = (s[3] >> 9) as u8;
+    out[10] = ((s[3] >> 17) | (s[4] << 4)) as u8;
+    out[11] = (s[4] >> 4) as u8;
+    out[12] = (s[4] >> 12) as u8;
+    out[13] = ((s[4] >> 20) | (s[5] << 1)) as u8;
+    out[14] = (s[5] >> 7) as u8;
+    out[15] = ((s[5] >> 15) | (s[6] << 6)) as u8;
+    out[16] = (s[6] >> 2) as u8;
+    out[17] = (s[6] >> 10) as u8;
+    out[18] = ((s[6] >> 18) | (s[7] << 3)) as u8;
+    out[19] = (s[7] >> 5) as u8;
+    out[20] = (s[7] >> 13) as u8;
+    out[21] = s[8] as u8;
+    out[22] = (s[8] >> 8) as u8;
+    out[23] = ((s[8] >> 16) | (s[9] << 5)) as u8;
+    out[24] = (s[9] >> 3) as u8;
+    out[25] = (s[9] >> 11) as u8;
+    out[26] = ((s[9] >> 19) | (s[10] << 2)) as u8;
+    out[27] = (s[10] >> 6) as u8;
+    out[28] = ((s[10] >> 14) | (s[11] << 7)) as u8;
+    out[29] = (s[11] >> 1) as u8;
+    out[30] = (s[11] >> 9) as u8;
+    out[31] = (s[11] >> 17) as u8;
+    out
+}
+
+/// Reduce a 64-byte little-endian integer mod L.
 fn sc_reduce(s: &[u8; 64]) -> [u8; 32] {
-
     let mut a = [0i64; 24];
-
-
     a[0] = 0x1fffff & load_3_i64(&s[0..3]);
     a[1] = 0x1fffff & (load_4_i64(&s[2..6]) >> 5);
     a[2] = 0x1fffff & (load_3_i64(&s[5..8]) >> 2);
@@ -665,198 +760,39 @@ fn sc_reduce(s: &[u8; 64]) -> [u8; 32] {
     a[22] = 0x1fffff & (load_4_i64(&s[57..61]) >> 6);
     a[23] = load_4_i64(&s[60..64]) >> 3;
 
-
-    sc_reduce_limbs(&mut a);
-
-
-    let mut out = [0u8; 32];
-    out[0] = a[0] as u8;
-    out[1] = (a[0] >> 8) as u8;
-    out[2] = ((a[0] >> 16) | (a[1] << 5)) as u8;
-    out[3] = (a[1] >> 3) as u8;
-    out[4] = (a[1] >> 11) as u8;
-    out[5] = ((a[1] >> 19) | (a[2] << 2)) as u8;
-    out[6] = (a[2] >> 6) as u8;
-    out[7] = ((a[2] >> 14) | (a[3] << 7)) as u8;
-    out[8] = (a[3] >> 1) as u8;
-    out[9] = (a[3] >> 9) as u8;
-    out[10] = ((a[3] >> 17) | (a[4] << 4)) as u8;
-    out[11] = (a[4] >> 4) as u8;
-    out[12] = (a[4] >> 12) as u8;
-    out[13] = ((a[4] >> 20) | (a[5] << 1)) as u8;
-    out[14] = (a[5] >> 7) as u8;
-    out[15] = ((a[5] >> 15) | (a[6] << 6)) as u8;
-    out[16] = (a[6] >> 2) as u8;
-    out[17] = (a[6] >> 10) as u8;
-    out[18] = ((a[6] >> 18) | (a[7] << 3)) as u8;
-    out[19] = (a[7] >> 5) as u8;
-    out[20] = (a[7] >> 13) as u8;
-    out[21] = a[8] as u8;
-    out[22] = (a[8] >> 8) as u8;
-    out[23] = ((a[8] >> 16) | (a[9] << 5)) as u8;
-    out[24] = (a[9] >> 3) as u8;
-    out[25] = (a[9] >> 11) as u8;
-    out[26] = ((a[9] >> 19) | (a[10] << 2)) as u8;
-    out[27] = (a[10] >> 6) as u8;
-    out[28] = ((a[10] >> 14) | (a[11] << 7)) as u8;
-    out[29] = (a[11] >> 1) as u8;
-    out[30] = (a[11] >> 9) as u8;
-    out[31] = (a[11] >> 17) as u8;
-
-    out
+    sc_reduce_tail(&mut a);
+    sc_pack(&a)
 }
 
-
-fn sc_reduce_limbs(a: &mut [i64; 24]) {
-
-
-    for i in (12..24).rev() {
-        let q = a[i];
-        if q == 0 { continue; }
-
-
-        let shift = i - 11;
-        a[shift + 0] -= q * 0x1cf5d3ed;
-        a[shift + 1] -= q * 0x009318d2;
-        a[shift + 2] -= q * 0x1de73596;
-        a[shift + 3] -= q * 0x1df3bd45;
-        a[shift + 4] -= q * 0x0000014d;
-
-        a[shift + 11] -= q * 0x00200000;
-        a[i] = 0;
-    }
-
-
-    for _ in 0..2 {
-        for i in 0..11 {
-            let carry = a[i] >> 21;
-            a[i] &= 0x1fffff;
-            a[i + 1] += carry;
-        }
-
-        for i in 0..11 {
-            if a[i] < 0 {
-                a[i] += 0x200000;
-                a[i + 1] -= 1;
-            }
-        }
-    }
-
-
-    let mut borrow = 0i64;
-    let mut tmp = [0i64; 12];
-
-
-    tmp[0] = a[0] - 0x1cf5d3ed;
-    tmp[1] = a[1] - 0x009318d2;
-    tmp[2] = a[2] - 0x1de73596;
-    tmp[3] = a[3] - 0x1df3bd45;
-    tmp[4] = a[4] - 0x0000014d;
-    tmp[5] = a[5];
-    tmp[6] = a[6];
-    tmp[7] = a[7];
-    tmp[8] = a[8];
-    tmp[9] = a[9];
-    tmp[10] = a[10];
-    tmp[11] = a[11] - 0x00200000;
-
-
-    for i in 0..11 {
-        tmp[i] += borrow;
-        borrow = tmp[i] >> 63;
-        if tmp[i] < 0 {
-            tmp[i] += 0x200000;
-            borrow = -1;
-        } else {
-            borrow = 0;
-        }
-    }
-    tmp[11] += borrow;
-
-
-    let mask = !(tmp[11] >> 63);
-    for i in 0..12 {
-        a[i] = (a[i] & !mask) | (tmp[i] & mask);
-    }
-}
-
-fn load_3_i64(s: &[u8]) -> i64 {
-    (s[0] as i64) | ((s[1] as i64) << 8) | ((s[2] as i64) << 16)
-}
-
-fn load_4_i64(s: &[u8]) -> i64 {
-    (s[0] as i64) | ((s[1] as i64) << 8) | ((s[2] as i64) << 16) | ((s[3] as i64) << 24)
-}
-
-
+/// Compute (a * b + c) mod L.
 fn sc_muladd(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
+    let a = sc_load(a);
+    let b = sc_load(b);
+    let c = sc_load(c);
 
-    let a_limbs = sc_load(a);
-    let b_limbs = sc_load(b);
-    let c_limbs = sc_load(c);
-
-
-    let mut product = [0i64; 24];
+    let mut s = [0i64; 24];
     for i in 0..12 {
         for j in 0..12 {
-            product[i + j] += a_limbs[i] * b_limbs[j];
+            s[i + j] += a[i] * b[j];
         }
     }
-
-
     for i in 0..12 {
-        product[i] += c_limbs[i];
+        s[i] += c[i];
     }
 
-
-    for i in 0..23 {
-        let carry = product[i] >> 21;
-        product[i] &= 0x1fffff;
-        product[i + 1] += carry;
+    // Products are ~2^46; bring every limb back to 21 bits before folding.
+    for k in (0..23).step_by(2) {
+        sc_carry_round(&mut s, k);
+    }
+    for k in (1..22).step_by(2) {
+        sc_carry_round(&mut s, k);
     }
 
-
-    sc_reduce_limbs(&mut product);
-
-
-    let mut out = [0u8; 32];
-    out[0] = product[0] as u8;
-    out[1] = (product[0] >> 8) as u8;
-    out[2] = ((product[0] >> 16) | (product[1] << 5)) as u8;
-    out[3] = (product[1] >> 3) as u8;
-    out[4] = (product[1] >> 11) as u8;
-    out[5] = ((product[1] >> 19) | (product[2] << 2)) as u8;
-    out[6] = (product[2] >> 6) as u8;
-    out[7] = ((product[2] >> 14) | (product[3] << 7)) as u8;
-    out[8] = (product[3] >> 1) as u8;
-    out[9] = (product[3] >> 9) as u8;
-    out[10] = ((product[3] >> 17) | (product[4] << 4)) as u8;
-    out[11] = (product[4] >> 4) as u8;
-    out[12] = (product[4] >> 12) as u8;
-    out[13] = ((product[4] >> 20) | (product[5] << 1)) as u8;
-    out[14] = (product[5] >> 7) as u8;
-    out[15] = ((product[5] >> 15) | (product[6] << 6)) as u8;
-    out[16] = (product[6] >> 2) as u8;
-    out[17] = (product[6] >> 10) as u8;
-    out[18] = ((product[6] >> 18) | (product[7] << 3)) as u8;
-    out[19] = (product[7] >> 5) as u8;
-    out[20] = (product[7] >> 13) as u8;
-    out[21] = product[8] as u8;
-    out[22] = (product[8] >> 8) as u8;
-    out[23] = ((product[8] >> 16) | (product[9] << 5)) as u8;
-    out[24] = (product[9] >> 3) as u8;
-    out[25] = (product[9] >> 11) as u8;
-    out[26] = ((product[9] >> 19) | (product[10] << 2)) as u8;
-    out[27] = (product[10] >> 6) as u8;
-    out[28] = ((product[10] >> 14) | (product[11] << 7)) as u8;
-    out[29] = (product[11] >> 1) as u8;
-    out[30] = (product[11] >> 9) as u8;
-    out[31] = (product[11] >> 17) as u8;
-
-    out
+    sc_reduce_tail(&mut s);
+    sc_pack(&s)
 }
 
-
+/// Unpack 32 bytes into 12 little-endian 21-bit limbs.
 fn sc_load(s: &[u8; 32]) -> [i64; 12] {
     let mut a = [0i64; 12];
     a[0] = 0x1fffff & load_3_i64(&s[0..3]);
@@ -874,13 +810,19 @@ fn sc_load(s: &[u8; 32]) -> [i64; 12] {
     a
 }
 
+fn load_3_i64(s: &[u8]) -> i64 {
+    (s[0] as i64) | ((s[1] as i64) << 8) | ((s[2] as i64) << 16)
+}
 
+fn load_4_i64(s: &[u8]) -> i64 {
+    (s[0] as i64) | ((s[1] as i64) << 8) | ((s[2] as i64) << 16) | ((s[3] as i64) << 24)
+}
+
+/// True if `s` is a canonically-reduced scalar (i.e. s < L).
 fn sc_is_valid(s: &[u8]) -> bool {
-
     if s.len() != 32 {
         return false;
     }
-
 
     const L: [u8; 32] = [
         0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58,
@@ -889,17 +831,11 @@ fn sc_is_valid(s: &[u8]) -> bool {
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
     ];
 
-
     let mut borrow: i16 = 0;
-
     for i in 0..32 {
         let diff = (s[i] as i16) - (L[i] as i16) - borrow;
-
-
         borrow = (diff >> 15) & 1;
     }
-
-
     borrow == 1
 }
 

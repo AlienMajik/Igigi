@@ -1,6 +1,6 @@
 [package]
 name = "lunarcore"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 authors = ["Yours App Team"]
 description = "LunarCore - Unified mesh firmware supporting MeshCore, Meshtastic, and RNode/Reticulum protocols"
@@ -30,8 +30,10 @@ meshtastic = []
 rnode = []
 
 [profile.release]
-opt-level = "s"
-lto = false
+# Curve25519 field arithmetic dominates boot and session setup; "s" left the
+# 10-limb multiplies unrolled-not-at-all and the i128 products out of line.
+opt-level = 3
+lto = "fat"
 codegen-units = 1
 debug = true
 

@@ -1,0 +1,6 @@
+# Override the firmware's xtensa target/build-std so these tests run on the host.
+[build]
+target = "x86_64-unknown-linux-gnu"
+
+[unstable]
+build-std = []

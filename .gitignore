@@ -14,3 +14,7 @@ Thumbs.db
 
 # Prebuilt flashable image (regenerate with espflash save-image)
 *.bin
+
+# host-side crypto KAT build output
+/crypto-kat/target/
+/crypto-kat/Cargo.lock

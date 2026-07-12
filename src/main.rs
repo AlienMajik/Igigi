@@ -61,7 +61,7 @@ pub enum DecryptResult {
     },
 }
 
-const FIRMWARE_VERSION: &str = "LunarCore v1.2.0";
+const FIRMWARE_VERSION: &str = "LunarCore v1.2.1";
 const BAUD_RATE: u32 = 115200;
 const RX_BUFFER_SIZE: usize = 512;
 const DEFAULT_FREQUENCY: u32 = 915_000_000;
@@ -1316,7 +1316,6 @@ where
         let session = match self.session_manager.get_session(recipient_public) {
             Some(s) => s,
             None => {
-                let our_x25519 = crypto::x25519::x25519_base(&self.identity.private_key);
                 let shared = crypto::x25519::x25519(&self.identity.private_key, recipient_public);
                 let params = SessionParams {
                     shared_secret: shared,
