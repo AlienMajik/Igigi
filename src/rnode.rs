@@ -83,11 +83,18 @@ pub enum RNodeCommand {
 
     Leave = 0x0A,
 
-    SaveConfig = 0x0B,
+    // Airtime limits (short/long). RNode firmware puts these at 0x0B/0x0C; we
+    // previously had Save/ResetConfig here, so an RNS airtime-limit command was
+    // being read as "reset the radio config".
+    StAlock = 0x0B,
 
-    ResetConfig = 0x0C,
+    LtAlock = 0x0C,
 
     Bootloader = 0x0D,
+
+    SaveConfig = 0x53,
+
+    ResetConfig = 0x54,
 
 
     StatRx = 0x21,
@@ -98,13 +105,13 @@ pub enum RNodeCommand {
 
     StatSnr = 0x24,
 
-    StatBattery = 0x25,
+    StatChtm = 0x25,
 
-    StatChannel = 0x26,
+    StatPhyPrm = 0x26,
 
-    AirtimeLimit = 0x27,
+    StatBattery = 0x27,
 
-    AirtimeUsage = 0x28,
+    StatCsma = 0x28,
 
 
     Blink = 0x30,
@@ -115,18 +122,17 @@ pub enum RNodeCommand {
 
     FwVersion = 0x50,
 
-    ProtocolVersion = 0x51,
-
     Platform = 0x48,
 
     Mcu = 0x49,
 
-    Board = 0x4A,
+    Board = 0x47,
 
     RomInfo = 0x4B,
 
 
-    HardwareSerial = 0x55,
+    // 0x55 is CMD_RESET in RNode firmware, so the device serial moved to 0x57.
+    HardwareSerial = 0x57,
 
     Signature = 0x56,
 
@@ -157,8 +163,8 @@ impl RNodeCommand {
             0x07 => Some(RNodeCommand::RadioLock),
             0x08 => Some(RNodeCommand::Detect),
             0x0A => Some(RNodeCommand::Leave),
-            0x0B => Some(RNodeCommand::SaveConfig),
-            0x0C => Some(RNodeCommand::ResetConfig),
+            0x0B => Some(RNodeCommand::StAlock),
+            0x0C => Some(RNodeCommand::LtAlock),
             0x0D => Some(RNodeCommand::Bootloader),
             0x0E => Some(RNodeCommand::Promisc),
             0x0F => Some(RNodeCommand::Ready),
@@ -174,28 +180,29 @@ impl RNodeCommand {
             0x22 => Some(RNodeCommand::StatTx),
             0x23 => Some(RNodeCommand::StatRssi),
             0x24 => Some(RNodeCommand::StatSnr),
-            0x25 => Some(RNodeCommand::StatBattery),
-            0x26 => Some(RNodeCommand::StatChannel),
-            0x27 => Some(RNodeCommand::AirtimeLimit),
-            0x28 => Some(RNodeCommand::AirtimeUsage),
+            0x25 => Some(RNodeCommand::StatChtm),
+            0x26 => Some(RNodeCommand::StatPhyPrm),
+            0x27 => Some(RNodeCommand::StatBattery),
+            0x28 => Some(RNodeCommand::StatCsma),
 
             0x30 => Some(RNodeCommand::Blink),
             0x31 => Some(RNodeCommand::LedIntensity),
             0x40 => Some(RNodeCommand::Random),
+            0x47 => Some(RNodeCommand::Board),
             0x48 => Some(RNodeCommand::Platform),
             0x49 => Some(RNodeCommand::Mcu),
-            0x4A => Some(RNodeCommand::Board),
             0x4B => Some(RNodeCommand::RomInfo),
             0x50 => Some(RNodeCommand::FwVersion),
-            0x51 => Some(RNodeCommand::ProtocolVersion),
-            0x55 => Some(RNodeCommand::HardwareSerial),
+            0x53 => Some(RNodeCommand::SaveConfig),
+            0x54 => Some(RNodeCommand::ResetConfig),
             0x56 => Some(RNodeCommand::Signature),
+            0x57 => Some(RNodeCommand::HardwareSerial),
             0x60 => Some(RNodeCommand::TcxoVoltage),
 
             0x90 => Some(RNodeCommand::Error),
             0xA0 => Some(RNodeCommand::RomData),
             0xB0 => Some(RNodeCommand::Info),
-            0xFE => Some(RNodeCommand::DataRssi),
+            // 0xFE is CMD_UNKNOWN in RNode/RNS -- never treat it as a command.
             _ => None,
         }
     }
@@ -504,6 +511,16 @@ impl RNodeConfig {
     }
 
 
+    /// LoRa symbol time in microseconds: (2^SF / bandwidth). Reported to RNS via
+    /// CMD_STAT_PHYPRM, which it uses for its airtime accounting.
+    pub fn symbol_time_us(&self) -> u32 {
+        if self.bandwidth == 0 {
+            return 0;
+        }
+        ((1u64 << self.spreading_factor) * 1_000_000 / self.bandwidth as u64) as u32
+    }
+
+
     pub fn packet_airtime_ms(&self, payload_len: usize) -> u32 {
         let sf = self.spreading_factor as f32;
         let bw = self.bandwidth as f32;
@@ -571,20 +588,37 @@ pub struct RNodeStats {
 }
 
 
+/// Reticulum's RNodeInterface probes with CMD_DETECT / CMD_FW_VERSION /
+/// CMD_PLATFORM / CMD_MCU and expects *binary* answers, not strings. These are the
+/// values real RNode firmware reports.
+pub mod rnode_id {
+    /// Reply payload for CMD_DETECT. RNS sets `detected = True` only on this byte.
+    pub const DETECT_RESP: u8 = 0x46;
+    /// KISS.PLATFORM_ESP32
+    pub const PLATFORM_ESP32: u8 = 0x80;
+    /// RNode firmware MCU_ESP32
+    pub const MCU_ESP32: u8 = 0x81;
+    /// RNode firmware BOARD_HELTEC32_V3 (closest match for the Heltec V4).
+    pub const BOARD_HELTEC32: u8 = 0x3A;
+    /// RNS requires firmware >= REQUIRED_FW_VER_MAJ.REQUIRED_FW_VER_MIN (1.52).
+    pub const FW_VERSION_MAJ: u8 = 1;
+    pub const FW_VERSION_MIN: u8 = 55;
+}
+
 #[derive(Debug, Clone)]
 pub struct RNodeIdentity {
 
     pub serial: [u8; 16],
 
-    pub platform: &'static str,
+    pub platform: u8,
 
-    pub mcu: &'static str,
+    pub mcu: u8,
 
-    pub board: &'static str,
+    pub board: u8,
 
-    pub fw_version: &'static str,
+    pub fw_version_maj: u8,
 
-    pub protocol_version: u8,
+    pub fw_version_min: u8,
 
     pub hw_revision: u8,
 }
@@ -593,11 +627,11 @@ impl Default for RNodeIdentity {
     fn default() -> Self {
         Self {
             serial: [0u8; 16],
-            platform: "ESP32-S3",
-            mcu: "ESP32-S3",
-            board: "LunarNode",
-            fw_version: "1.0.0-lunarcore",
-            protocol_version: 1,
+            platform: rnode_id::PLATFORM_ESP32,
+            mcu: rnode_id::MCU_ESP32,
+            board: rnode_id::BOARD_HELTEC32,
+            fw_version_maj: rnode_id::FW_VERSION_MAJ,
+            fw_version_min: rnode_id::FW_VERSION_MIN,
             hw_revision: 1,
         }
     }
@@ -608,9 +642,12 @@ impl RNodeIdentity {
     pub fn identity_hash(&self) -> [u8; 32] {
         let mut data = [0u8; 64];
         data[..16].copy_from_slice(&self.serial);
-        data[16..24].copy_from_slice(self.platform.as_bytes().get(..8).unwrap_or(b"ESP32-S3"));
-        data[24] = self.protocol_version;
-        data[25] = self.hw_revision;
+        data[16] = self.platform;
+        data[17] = self.mcu;
+        data[18] = self.board;
+        data[19] = self.fw_version_maj;
+        data[20] = self.fw_version_min;
+        data[21] = self.hw_revision;
         Sha256::hash(&data)
     }
 }
@@ -639,6 +676,8 @@ pub struct RNodeHandler {
     led_intensity: u8,
 
     airtime_limit: u32,
+
+    airtime_limit_long: u32,
 }
 
 impl RNodeHandler {
@@ -654,6 +693,7 @@ impl RNodeHandler {
             identity: RNodeIdentity::default(),
             random_seed: 0,
             battery_mv: 0,
+            airtime_limit_long: 0,
             led_intensity: 64,
             airtime_limit: 0,
         }
@@ -675,6 +715,18 @@ impl RNodeHandler {
 
     pub fn set_battery_voltage(&mut self, mv: u16) {
         self.battery_mv = mv;
+    }
+
+
+    /// Rough Li-ion charge estimate (3.0 V empty .. 4.2 V full) for CMD_STAT_BAT.
+    fn battery_percent(&self) -> u8 {
+        const EMPTY_MV: u16 = 3000;
+        const FULL_MV: u16 = 4200;
+        if self.battery_mv <= EMPTY_MV {
+            return 0;
+        }
+        let span = (FULL_MV - EMPTY_MV) as u32;
+        (((self.battery_mv - EMPTY_MV) as u32 * 100) / span).min(100) as u8
     }
 
 
@@ -793,7 +845,9 @@ impl RNodeHandler {
 
 
             Some(RNodeCommand::RadioState) => {
-                if frame.data.len() >= 1 {
+                // 0xFF is RADIO_STATE_ASK -- a query, not "switch on". Treating it as
+                // a set would silently power the radio up behind RNS's back.
+                if frame.data.len() >= 1 && frame.data[0] != 0xFF {
                     self.state = if frame.data[0] != 0 {
                         RNodeState::Online
                     } else {
@@ -822,9 +876,8 @@ impl RNodeHandler {
 
 
             Some(RNodeCommand::Detect) => {
-
-
-                KissFrame::command_frame(RNodeCommand::Detect, &[0x01, self.identity.hw_revision])
+                // RNS only sets `detected` when this payload is exactly DETECT_RESP.
+                KissFrame::command_frame(RNodeCommand::Detect, &[rnode_id::DETECT_RESP])
             }
 
             Some(RNodeCommand::Ready) => {
@@ -832,36 +885,24 @@ impl RNodeHandler {
                 KissFrame::command_frame(RNodeCommand::Ready, &[0x01])
             }
 
+            // RNS reads exactly two bytes here and refuses anything below 1.52.
             Some(RNodeCommand::FwVersion) => {
                 KissFrame::command_frame(
                     RNodeCommand::FwVersion,
-                    self.identity.fw_version.as_bytes(),
+                    &[self.identity.fw_version_maj, self.identity.fw_version_min],
                 )
-            }
-
-            Some(RNodeCommand::ProtocolVersion) => {
-                KissFrame::command_frame(RNodeCommand::ProtocolVersion, &[self.identity.protocol_version])
             }
 
             Some(RNodeCommand::Platform) => {
-                KissFrame::command_frame(
-                    RNodeCommand::Platform,
-                    self.identity.platform.as_bytes(),
-                )
+                KissFrame::command_frame(RNodeCommand::Platform, &[self.identity.platform])
             }
 
             Some(RNodeCommand::Mcu) => {
-                KissFrame::command_frame(
-                    RNodeCommand::Mcu,
-                    self.identity.mcu.as_bytes(),
-                )
+                KissFrame::command_frame(RNodeCommand::Mcu, &[self.identity.mcu])
             }
 
             Some(RNodeCommand::Board) => {
-                KissFrame::command_frame(
-                    RNodeCommand::Board,
-                    self.identity.board.as_bytes(),
-                )
+                KissFrame::command_frame(RNodeCommand::Board, &[self.identity.board])
             }
 
             Some(RNodeCommand::HardwareSerial) => {
@@ -891,33 +932,54 @@ impl RNodeHandler {
                 KissFrame::command_frame(RNodeCommand::StatSnr, &[self.stats.last_snr as u8])
             }
 
+            // RNode reports battery as [state, percent].
             Some(RNodeCommand::StatBattery) => {
-                KissFrame::command_frame(RNodeCommand::StatBattery, &self.battery_mv.to_be_bytes())
+                let pct = self.battery_percent();
+                KissFrame::command_frame(RNodeCommand::StatBattery, &[0x01, pct])
             }
 
-            Some(RNodeCommand::StatChannel) => {
-
-
+            // Channel-time metrics: [airtime_short, airtime_long, ch_util_short, ch_util_long],
+            // each a percentage scaled to 0..255 in RNode firmware.
+            Some(RNodeCommand::StatChtm) => {
                 let util = if self.stats.channel_busy > 0 {
                     ((self.stats.airtime_used * 100) / self.stats.channel_busy).min(100) as u8
                 } else {
                     0u8
                 };
-                KissFrame::command_frame(RNodeCommand::StatChannel, &[util])
+                KissFrame::command_frame(RNodeCommand::StatChtm, &[util, util, util, util])
             }
 
-            Some(RNodeCommand::AirtimeLimit) => {
-                if frame.data.len() >= 4 {
-                    self.airtime_limit = u32::from_be_bytes([
-                        frame.data[0], frame.data[1], frame.data[2], frame.data[3]
-                    ]);
+            // Physical parameters RNS uses for airtime maths: symbol time (ms, u16),
+            // symbol rate (u16), preamble symbols (u16), csma slot time.
+            Some(RNodeCommand::StatPhyPrm) => {
+                let sym_us = self.config.symbol_time_us();
+                let sym_ms = (sym_us / 1000).min(u16::MAX as u32) as u16;
+                let sym_rate = if sym_us > 0 { (1_000_000 / sym_us).min(u16::MAX as u32) as u16 } else { 0 };
+                let preamble = self.config.preamble_length;
+                let mut payload = [0u8; 6];
+                payload[0..2].copy_from_slice(&sym_ms.to_be_bytes());
+                payload[2..4].copy_from_slice(&sym_rate.to_be_bytes());
+                payload[4..6].copy_from_slice(&preamble.to_be_bytes());
+                KissFrame::command_frame(RNodeCommand::StatPhyPrm, &payload)
+            }
+
+            Some(RNodeCommand::StatCsma) => {
+                KissFrame::command_frame(RNodeCommand::StatCsma, &[0x00, 0x00, 0x00])
+            }
+
+            // Short/long airtime limits, sent by RNS as a percentage byte.
+            Some(RNodeCommand::StAlock) => {
+                if frame.data.len() >= 1 {
+                    self.airtime_limit = frame.data[0] as u32;
                 }
-                KissFrame::command_frame(RNodeCommand::AirtimeLimit, &self.airtime_limit.to_be_bytes())
+                KissFrame::command_frame(RNodeCommand::StAlock, &[self.airtime_limit as u8])
             }
 
-            Some(RNodeCommand::AirtimeUsage) => {
-                let usage = (self.stats.airtime_used % (u32::MAX as u64)) as u32;
-                KissFrame::command_frame(RNodeCommand::AirtimeUsage, &usage.to_be_bytes())
+            Some(RNodeCommand::LtAlock) => {
+                if frame.data.len() >= 1 {
+                    self.airtime_limit_long = frame.data[0] as u32;
+                }
+                KissFrame::command_frame(RNodeCommand::LtAlock, &[self.airtime_limit_long as u8])
             }
 
 
@@ -983,24 +1045,38 @@ impl RNodeHandler {
     }
 
 
+    /// Deliver a received LoRa packet to the host.
+    ///
+    /// It must go out as CMD_DATA (0x00) carrying only the raw packet bytes: RNS
+    /// collects received packets from CMD_DATA and treats 0xFE as CMD_UNKNOWN, so
+    /// the old DataRssi(0xFE) frame -- with RSSI/SNR appended to the payload -- was
+    /// silently discarded by Reticulum. RSSI and SNR go in their own stat frames,
+    /// the way real RNode firmware reports them.
     pub fn process_lora_packet(&mut self, data: &[u8], rssi: i16, snr: i8) -> KissFrame {
         self.stats.rx_count += 1;
         self.stats.rx_bytes += data.len() as u64;
         self.stats.last_rssi = rssi;
         self.stats.last_snr = snr;
 
-
-        let mut frame = KissFrame::new(RNodeCommand::DataRssi as u8);
+        let mut frame = KissFrame::new(KissCommand::DataFrame as u8);
         for &b in data {
             let _ = frame.data.push(b);
         }
-
-        let rssi_bytes = rssi.to_be_bytes();
-        let _ = frame.data.push(rssi_bytes[0]);
-        let _ = frame.data.push(rssi_bytes[1]);
-        let _ = frame.data.push(snr as u8);
-
         frame
+    }
+
+
+    /// CMD_STAT_RSSI: one byte, RSSI + 157 (RNS subtracts RSSI_OFFSET = 157).
+    pub fn rssi_frame(&self) -> Option<KissFrame> {
+        let encoded = (self.stats.last_rssi as i32 + 157).clamp(0, 255) as u8;
+        KissFrame::command_frame(RNodeCommand::StatRssi, &[encoded])
+    }
+
+
+    /// CMD_STAT_SNR: one signed byte in quarter-dB units (RNS multiplies by 0.25).
+    pub fn snr_frame(&self) -> Option<KissFrame> {
+        let quarter_db = (self.stats.last_snr as i32 * 4).clamp(-128, 127) as i8;
+        KissFrame::command_frame(RNodeCommand::StatSnr, &[quarter_db as u8])
     }
 
 

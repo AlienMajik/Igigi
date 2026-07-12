@@ -1,6 +1,6 @@
 # LunarCore — Working State & TODO
 
-Snapshot: 2026-07-12. Firmware **v1.2.2**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
+Snapshot: 2026-07-12. Firmware **v1.2.3**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
 
 ## What works (verified on hardware + phone)
 
@@ -107,14 +107,21 @@ boot animation from 2 cycles + 1500 ms branding hold down to 1 cycle + 400 ms.
 Note the OLED's `WAITING` just means "no app connected" (vs `CONNECTED` / `RELAY:n`) — it
 was reporting the truth; RX/RSSI were 0 because the radio really was deaf.
 
-## Reticulum / RNode: DOES NOT WORK YET (tested 2026-07-12)
+## Reticulum / RNode: WORKS (fixed + verified 2026-07-12, v1.2.3)
 
-Tested against real Reticulum (RNS 1.3.8) — it fails at the very first step:
+Verified against real Reticulum (RNS 1.3.8). The interface comes up, validates, and
+transmits on air:
 
 ```
-[Error] Could not detect device for RNodeInterface[LunarCore RNode]
-    online: False   detected: False   fw: 0.0
+Serial port /dev/ttyACM0 is now open
+Radio reporting frequency is 914.875 MHz    bandwidth 250.0 KHz
+Radio reporting TX power is 14 dBm          SF 8   CR 5
+On-air bitrate is now 6.25 kbps
+RNodeInterface[LunarCore RNode] is configured and powered up
+    online: True   detected: True
 ```
+Three Reticulum announces pushed 501 bytes through the interface and the board's own
+counter went to `TX: 3` — i.e. the SX1262 really keyed up, not just the KISS layer.
 
 **How to test it yourself:**
 
@@ -138,35 +145,44 @@ mkdir -p rnsconfig && cat > rnsconfig/config <<'EOF'
     spreadingfactor = 8
     codingrate = 5
 EOF
-./rnsenv/bin/rnsd --config ./rnsconfig -vvv     # look for "Could not detect device"
+./rnsenv/bin/rnsd --config ./rnsconfig -vvv     # expect "is configured and powered up"
 ```
-Success looks like `Serial port /dev/ttyACM0 is now open` + the interface going online in
-`rnstatus`; anything else means the probe failed.
+Success looks like `Serial port /dev/ttyACM0 is now open` + `is configured and powered up`.
 
-**Why it fails.** RNS's `RNodeInterface.detect()` sends CMD_DETECT/FW_VERSION/PLATFORM/MCU
-and expects specific *binary* replies. LunarCore answers with its own ad-hoc values and
-ASCII strings (raw KISS probe of the live board):
+### What was wrong
 
-| RNS probe | RNS expects | LunarCore replies | |
+The KISS *framing* was always fine — that's all v1.2.0's "RNode/KISS verified" ever meant.
+The RNode *protocol* above it was bespoke, and Reticulum rejected it. Fixed in `rnode.rs`:
+
+**Identity replies.** RNS's `detect()` expects *binary* answers; we sent ad-hoc values and
+ASCII strings:
+
+| RNS probe | RNS expects | was | now |
 |---|---|---|---|
-| `CMD_DETECT` (0x08) | payload `0x46` (DETECT_RESP) | `01 01` | **fatal — detect fails** |
-| `CMD_FW_VERSION` (0x50) | 2 bytes `[maj, min]`, must be **>= 1.52** | ASCII `"1.0.0-lunarcore"` | wrong |
-| `CMD_PLATFORM` (0x48) | 1 byte (`PLATFORM_ESP32 = 0x80`) | ASCII `"ESP32-S3"` | wrong |
-| `CMD_MCU` (0x49) | 1 byte | ASCII `"ESP32-S3"` | wrong |
-| `CMD_BOARD` (0x47) | 1 byte | unmapped (LunarCore uses 0x4A) | wrong opcode |
+| `CMD_DETECT` (0x08) | payload `0x46` | `01 01` | `46` ✓ **(fatal — detect never fired)** |
+| `CMD_FW_VERSION` (0x50) | `[maj, min]`, **>= 1.52** | ASCII `"1.0.0-lunarcore"` | `01 37` (1.55) ✓ |
+| `CMD_PLATFORM` (0x48) | 1 byte (ESP32 = `0x80`) | ASCII `"ESP32-S3"` | `80` ✓ |
+| `CMD_MCU` (0x49) | 1 byte | ASCII `"ESP32-S3"` | `81` ✓ |
+| `CMD_BOARD` | 1 byte on **0x47** | mapped to 0x4A | `3a` on 0x47 ✓ |
 
-Several opcodes also collide with real RNode firmware: LunarCore uses 0x0B/0x0C for
-Save/ResetConfig where RNode has `CMD_ST_ALOCK`/`CMD_LT_ALOCK`; 0x25/0x26/0x27 are
-Battery/Channel/AirtimeLimit where RNode has `STAT_CHTM`/`STAT_PHYPRM`/`STAT_BAT`; 0x51 is
-ProtocolVersion where RNode has `CMD_ROM_READ`.
+**Received packets were thrown away.** `process_lora_packet()` emitted them as
+`DataRssi = 0xFE` with RSSI/SNR appended to the payload — but **0xFE is `CMD_UNKNOWN` in
+RNS**, so Reticulum discarded every packet. Now sent as `CMD_DATA` (0x00) with the raw
+bytes, followed by `CMD_STAT_RSSI` (one byte, `rssi + 157`) and `CMD_STAT_SNR` (signed
+byte, quarter-dB) — the way real RNode firmware reports them.
 
-Even after detect passes, RNS calls `validateRadioState()`, which re-reads freq/bandwidth/
-txpower/sf/cr from the device and **fails the interface on any mismatch** — so those
-getters must echo back exactly what was set, in RNS's binary formats.
+**Colliding opcodes.** 0x0B/0x0C were Save/ResetConfig but are `ST_ALOCK`/`LT_ALOCK` in
+RNode — an RNS airtime-limit command was being read as *"reset the radio config"*.
+0x25/0x26/0x27/0x28 were Battery/Channel/Airtime but are `STAT_CHTM`/`STAT_PHYPRM`/
+`STAT_BAT`/`STAT_CSMA`. 0x55 was HardwareSerial but is `CMD_RESET`. All remapped
+(Save/Reset moved to 0x53/0x54, serial to 0x57), and `STAT_PHYPRM`/`STAT_CHTM`/`STAT_BAT`
+now return real values.
 
-So the KISS *framing* is fine (that's what "RNode/KISS works over USB" in v1.2.0 meant —
-it framed and answered, but with values no real Reticulum accepts). Making this actually
-work means aligning `src/rnode.rs` opcodes + response encodings with RNode firmware.
+**`RADIO_STATE_ASK`.** RNS *queries* radio state with `0xFF`; we treated any nonzero as
+"switch the radio on", so a query silently powered up the radio behind RNS's back.
+
+The config getters (freq/bandwidth/txpower/SF/CR, big-endian) were already correct, which
+is why `validateRadioState()` passed once detection worked.
 
 ## Not yet verified / TODO
 
@@ -180,12 +196,15 @@ work means aligning `src/rnode.rs` opcodes + response encodings with RNode firmw
   protocol has to be chosen; it can't bridge both simultaneously.
 - **Meshtastic PKC DMs** — the x25519 fix should make these work for the first time, but
   confirming needs a second node.
+- **Reticulum RX from another RNode** — TX on air is confirmed (`TX: 3` for 3 announces);
+  receiving a Reticulum packet needs a second RNode-speaking radio to test. The RX path is
+  now correct by construction (CMD_DATA + STAT_RSSI/STAT_SNR) but is unexercised.
 - **Battery %** — only meaningful with a battery on the JST connector.
 - MeshCore companion: `GET_CHANNEL` / `GET_CUSTOM_VARS` currently reply `OK` instead of
   full data — fine for connecting, revisit if channel/custom-var UI misbehaves.
 - Region is hardcoded to US-style defaults; no region selection yet.
-- Remaining boot time is ~2.5 s of deliberate USB-enumeration delay plus a ~3.6 s OLED boot
-  animation; trim those if 8 s still feels slow.
+- `rnode.rs` still has no runnable tests (same trap that hid the crypto bugs) — it is only
+  exercised by pointing real RNS at the board. Worth a host harness like `crypto-kat/`.
 - Dead files not in the module tree: `wifi.rs`, `power.rs`, `ota.rs`, `contact.rs`,
   `identity.rs`, `packet_id.rs`.
 

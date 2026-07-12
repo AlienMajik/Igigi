@@ -61,7 +61,7 @@ pub enum DecryptResult {
     },
 }
 
-const FIRMWARE_VERSION: &str = "LunarCore v1.2.2";
+const FIRMWARE_VERSION: &str = "LunarCore v1.2.3";
 const BAUD_RATE: u32 = 115200;
 const RX_BUFFER_SIZE: usize = 512;
 const DEFAULT_FREQUENCY: u32 = 915_000_000;
@@ -1317,9 +1317,16 @@ where
                 }
             }
             Protocol::RNode => {
+                // Packet first as CMD_DATA, then RSSI/SNR as their own stat frames --
+                // that is how RNode firmware reports them and what RNS parses.
                 let frame = self.rnode.process_lora_packet(data, rssi, snr);
-                let encoded = frame.encode();
-                let _ = uart.write(&encoded);
+                let _ = uart.write(&frame.encode());
+                if let Some(f) = self.rnode.rssi_frame() {
+                    let _ = uart.write(&f.encode());
+                }
+                if let Some(f) = self.rnode.snr_frame() {
+                    let _ = uart.write(&f.encode());
+                }
             }
             _ => {
                 // No app connected / no protocol active: nothing to deliver.
