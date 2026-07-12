@@ -107,6 +107,67 @@ boot animation from 2 cycles + 1500 ms branding hold down to 1 cycle + 400 ms.
 Note the OLED's `WAITING` just means "no app connected" (vs `CONNECTED` / `RELAY:n`) — it
 was reporting the truth; RX/RSSI were 0 because the radio really was deaf.
 
+## Reticulum / RNode: DOES NOT WORK YET (tested 2026-07-12)
+
+Tested against real Reticulum (RNS 1.3.8) — it fails at the very first step:
+
+```
+[Error] Could not detect device for RNodeInterface[LunarCore RNode]
+    online: False   detected: False   fw: 0.0
+```
+
+**How to test it yourself:**
+
+```bash
+python3 -m venv rnsenv && ./rnsenv/bin/pip install rns
+mkdir -p rnsconfig && cat > rnsconfig/config <<'EOF'
+[reticulum]
+  enable_transport = False
+  share_instance = No
+  panic_on_interface_error = No
+[logging]
+  loglevel = 6
+[interfaces]
+  [[LunarCore RNode]]
+    type = RNodeInterface
+    interface_enabled = True
+    port = /dev/ttyACM0
+    frequency = 914875000
+    bandwidth = 250000
+    txpower = 14
+    spreadingfactor = 8
+    codingrate = 5
+EOF
+./rnsenv/bin/rnsd --config ./rnsconfig -vvv     # look for "Could not detect device"
+```
+Success looks like `Serial port /dev/ttyACM0 is now open` + the interface going online in
+`rnstatus`; anything else means the probe failed.
+
+**Why it fails.** RNS's `RNodeInterface.detect()` sends CMD_DETECT/FW_VERSION/PLATFORM/MCU
+and expects specific *binary* replies. LunarCore answers with its own ad-hoc values and
+ASCII strings (raw KISS probe of the live board):
+
+| RNS probe | RNS expects | LunarCore replies | |
+|---|---|---|---|
+| `CMD_DETECT` (0x08) | payload `0x46` (DETECT_RESP) | `01 01` | **fatal — detect fails** |
+| `CMD_FW_VERSION` (0x50) | 2 bytes `[maj, min]`, must be **>= 1.52** | ASCII `"1.0.0-lunarcore"` | wrong |
+| `CMD_PLATFORM` (0x48) | 1 byte (`PLATFORM_ESP32 = 0x80`) | ASCII `"ESP32-S3"` | wrong |
+| `CMD_MCU` (0x49) | 1 byte | ASCII `"ESP32-S3"` | wrong |
+| `CMD_BOARD` (0x47) | 1 byte | unmapped (LunarCore uses 0x4A) | wrong opcode |
+
+Several opcodes also collide with real RNode firmware: LunarCore uses 0x0B/0x0C for
+Save/ResetConfig where RNode has `CMD_ST_ALOCK`/`CMD_LT_ALOCK`; 0x25/0x26/0x27 are
+Battery/Channel/AirtimeLimit where RNode has `STAT_CHTM`/`STAT_PHYPRM`/`STAT_BAT`; 0x51 is
+ProtocolVersion where RNode has `CMD_ROM_READ`.
+
+Even after detect passes, RNS calls `validateRadioState()`, which re-reads freq/bandwidth/
+txpower/sf/cr from the device and **fails the interface on any mismatch** — so those
+getters must echo back exactly what was set, in RNS's binary formats.
+
+So the KISS *framing* is fine (that's what "RNode/KISS works over USB" in v1.2.0 meant —
+it framed and answered, but with values no real Reticulum accepts). Making this actually
+work means aligning `src/rnode.rs` opcodes + response encodings with RNode firmware.
+
 ## Not yet verified / TODO
 
 - **Nodes appearing in the Meshtastic app node list** — packets now decode and are queued
