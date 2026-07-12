@@ -61,7 +61,7 @@ pub enum DecryptResult {
     },
 }
 
-const FIRMWARE_VERSION: &str = "LunarCore v1.2.1";
+const FIRMWARE_VERSION: &str = "LunarCore v1.2.2";
 const BAUD_RATE: u32 = 115200;
 const RX_BUFFER_SIZE: usize = 512;
 const DEFAULT_FREQUENCY: u32 = 915_000_000;
@@ -958,11 +958,12 @@ where
 
     fn configure_radio_for_protocol(&mut self, protocol: Protocol) {
         let config = match protocol {
+            // MeshCore US default: 910.525 MHz, SF11, 250 kHz, CR 4/5.
             Protocol::MeshCore => RadioConfig {
                 frequency: 910_525_000,
-                spreading_factor: 7,
-                bandwidth: 0x03,
-                coding_rate: 1,
+                spreading_factor: 11,
+                bandwidth: 0x05, // 250 kHz
+                coding_rate: 1,  // 4/5
                 tx_power: 14,
                 sync_word: 0x12,
                 preamble_length: 16,
@@ -970,17 +971,22 @@ where
                 implicit_header: false,
                 ldro: false,
             },
+            // Meshtastic US LongFast: 906.875 MHz, SF11, 250 kHz, CR 4/5, sync 0x2B.
+            // LDRO must MATCH the sender or nothing decodes. RadioLib enables it only
+            // when symbol time >= 16 ms; SF11 @ 250 kHz is 2048/250 = 8.2 ms, so real
+            // Meshtastic runs with LDRO OFF. configure() still auto-enables it if the
+            // symbol time ever does cross the threshold.
             Protocol::Meshtastic => RadioConfig {
                 frequency: 906_875_000,
                 spreading_factor: 11,
                 bandwidth: 0x05, // 250 kHz (LongFast)
-                coding_rate: 1,
+                coding_rate: 1,  // 4/5
                 tx_power: 17,
                 sync_word: 0x2B,
                 preamble_length: 16,
                 crc_enabled: true,
                 implicit_header: false,
-                ldro: true,
+                ldro: false,
             },
             Protocol::RNode => {
                 let cfg = self.rnode.config();
@@ -1009,6 +1015,18 @@ where
             log::error!("Failed to configure radio: {:?}", e);
         }
         self.router.set_lora_protocol(protocol);
+
+        // configure() leaves the chip in standby. Without re-arming RX here the
+        // radio goes deaf the moment an app selects a protocol -- which is what
+        // made the node hear nothing over the air.
+        self.rx_active = false;
+        match self.radio.start_rx(0) {
+            Ok(()) => {
+                self.rx_active = true;
+                log::info!("[RADIO] RX re-armed for {}", protocol.name());
+            }
+            Err(e) => log::error!("[RADIO] Failed to re-arm RX: {:?}", e),
+        }
     }
 
     fn handle_meshcore_frame(&mut self, frame: &Frame, uart: &SerialIo) {
@@ -1276,19 +1294,26 @@ where
                 }
             }
             Protocol::Meshtastic => {
-                if let Some(packet) = self.meshtastic.process_lora_packet(data, rssi as i32, snr as f32) {
-                    if let Some(from_radio) = meshtastic::encode_fromradio_packet(&packet) {
-                        if self.serial_protocol == Protocol::Meshtastic {
-                            if let Some(serial_frame) = self.meshtastic.build_serial_frame(&from_radio) {
-                                let _ = uart.write(&serial_frame);
+                match self.meshtastic.process_lora_packet(data, rssi as i32, snr as f32) {
+                    Some(packet) => match meshtastic::encode_fromradio_packet(&packet) {
+                        Some(from_radio) => {
+                            if self.serial_protocol == Protocol::Meshtastic {
+                                if let Some(serial_frame) = self.meshtastic.build_serial_frame(&from_radio) {
+                                    let _ = uart.write(&serial_frame);
+                                }
+                            }
+                            if self.ble.has_meshtastic_client() {
+                                let _ = self.ble.queue_from_radio(&from_radio);
+                                self.meshtastic.rx_count = self.meshtastic.rx_count.wrapping_add(1);
+                                let _ = self.ble.notify_from_num(self.meshtastic.rx_count);
+                                log::info!("[MT] decoded -> app ({} bytes)", from_radio.len());
+                            } else {
+                                log::info!("[MT] decoded, no app connected");
                             }
                         }
-                        if self.ble.has_meshtastic_client() {
-                            let _ = self.ble.queue_from_radio(&from_radio);
-                            self.meshtastic.rx_count = self.meshtastic.rx_count.wrapping_add(1);
-                            let _ = self.ble.notify_from_num(self.meshtastic.rx_count);
-                        }
-                    }
+                        None => log::warn!("[MT] decoded but FromRadio encode failed"),
+                    },
+                    None => log::warn!("[MT] LoRa packet dropped (parse/decrypt failed)"),
                 }
             }
             Protocol::RNode => {
@@ -1606,9 +1631,11 @@ fn run_lunarcore() -> ! {
         &uart_config,
     ).unwrap();
     let serial = SerialIo::new(uart);
-    // Give the host time to enumerate the USB CDC port so early init logs
-    // (and any panic during init) are actually visible on a monitor.
-    FreeRtos::delay_ms(2500);
+    // Give the host a moment to enumerate the USB CDC port so early init logs (and
+    // any panic during init) land on a monitor. Raise this if you are debugging a
+    // crash that happens before the first log line appears; the UART header always
+    // has the full log regardless.
+    FreeRtos::delay_ms(500);
     log::info!("[INIT] Serial OK (UART0 header + native USB)");
     log::info!("[INIT] {} starting on Heltec V4", FIRMWARE_VERSION);
 
@@ -1744,25 +1771,11 @@ fn run_lunarcore() -> ! {
     log::info!(" Waiting for protocol detection...");
     log::info!("========================================");
 
-    let meshcore_config = RadioConfig {
-        frequency: 910_525_000,
-        spreading_factor: 7,
-        bandwidth: 0x03,
-        coding_rate: 1,
-        tx_power: 14,
-        sync_word: 0x12,
-        preamble_length: 16,
-        crc_enabled: true,
-        implicit_header: false,
-        ldro: false,
-    };
-    if lunarcore.radio.configure(&meshcore_config).is_ok() {
-        log::info!("[INIT] Radio configured for MeshCore (910.525MHz, SF7, 62.5kHz, private sync)");
-    }
-    if lunarcore.radio.start_rx(0).is_ok() {
-        lunarcore.rx_active = true;
-        log::info!("[INIT] RX mode started - listening for LoRa packets");
-    }
+    // Listen on Meshtastic LongFast by default so the node hears real traffic before
+    // any app connects. An app selecting a different protocol re-configures and
+    // re-arms RX via configure_radio_for_protocol().
+    lunarcore.configure_radio_for_protocol(Protocol::Meshtastic);
+    log::info!("[INIT] Radio configured for Meshtastic LongFast (906.875MHz, SF11, 250kHz, sync 0x2B)");
 
     let mut last_second = 0u32;
     let mut battery_check_interval = 0u32;
@@ -1866,13 +1879,20 @@ fn run_lunarcore() -> ! {
             }
             if irq != 0 {
                 if irq & 0x40 != 0 {
+                    // RF energy arrived but failed CRC -- almost always a modem
+                    // parameter mismatch (SF/BW/CR/LDRO/sync) against the sender.
                     lunarcore.stats.rx_errors += 1;
+                    log::warn!("[RADIO] CRC error (irq=0x{:04X})", irq);
                 }
                 if (irq & 0x02 != 0) && (irq & 0x40 == 0) {
                     match lunarcore.radio.read_packet() {
                         Ok((data, rssi, snr)) => {
                             lunarcore.stats.rx_packets += 1;
                             lunarcore.stats.last_rssi = rssi;
+                            log::info!(
+                                "[RADIO] RX {} bytes, RSSI {} dBm, SNR {}",
+                                data.len(), rssi, snr
+                            );
                             lunarcore.route_rx_packet(&data, rssi, snr, &serial);
                             if lunarcore.maybe_relay_packet(&data, now) {
                                 lunarcore.led.flash(3);

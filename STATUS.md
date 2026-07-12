@@ -1,8 +1,11 @@
 # LunarCore — Working State & TODO
 
-Snapshot: 2026-07-12. Firmware **v1.2.1**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
+Snapshot: 2026-07-12. Firmware **v1.2.2**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
 
 ## What works (verified on hardware + phone)
+
+- **Over-the-air RX works** — the node now receives and decodes real Meshtastic LongFast
+  traffic from neighbouring nodes (verified: 38–101 byte packets at −70 to −85 dBm).
 
 - **Meshtastic over BLE** — connects, stays connected, completes config handshake,
   shows as Heltec V4. (Empty node list is expected when no other Meshtastic nodes
@@ -71,12 +74,49 @@ Boot went **30.7 s → 8.0 s** (crypto: 23.3 s → 0.58 s). Also deleted a dead 
 in `encrypt_for_tx` whose result was computed and never used — a whole extra scalar mult on
 every new-peer session setup.
 
+## Radio / over-the-air RX (fixed 2026-07-12, v1.2.2)
+
+The node heard nothing over the air (display stuck at RX 0 / RSSI 0). Three bugs, all in
+the path between "pick a protocol" and "actually listen":
+
+1. **`configure_radio_for_protocol()` never re-armed RX.** It called `radio.configure()`
+   and returned, leaving the chip in standby while `rx_active` stayed `true` — so the
+   `!rx_active && state==Standby` recovery in the main loop never fired either. The radio
+   went deaf the instant an app selected a protocol. (The MeshCore companion path at
+   `main.rs:1176` had always done the `start_rx()` correctly; this path just didn't.)
+2. **`Sx1262::configure()` wrote modem params without dropping to standby.**
+   SetRfFrequency / SetModulationParams / SetPacketParams are only honoured in STDBY, so
+   reconfiguring a receiving chip silently kept the *old* parameters. `configure()` now
+   calls `set_standby()` first (matching `start_rx()`/`transmit()`, which already did).
+3. **LDRO was force-enabled for Meshtastic.** LDRO must *match* the sender or nothing
+   decodes. RadioLib enables it only when symbol time ≥ 16 ms; LongFast (SF11 @ 250 kHz)
+   is 2048/250 = 8.2 ms, so real Meshtastic runs LDRO **off**. We forced it on.
+
+Also: the boot default was MeshCore at **SF7 / 62.5 kHz**, which is not MeshCore either
+(real MeshCore US is SF11 / 250 kHz). The node now boots listening on Meshtastic LongFast
+so it hears traffic before any app connects, and both presets are corrected.
+
+Added logging for what was previously silent: `[RADIO] RX <n> bytes, RSSI …`,
+`[RADIO] CRC error`, and `[MT] decoded -> app` / `dropped (parse/decrypt failed)`. A CRC
+error means RF arrived but the modem params disagree with the sender — that's the signal
+to check SF/BW/CR/LDRO/sync, not frequency.
+
+Boot also trimmed **8.0 s → 3.4 s**: USB-enumeration wait 2500 ms → 500 ms, and the OLED
+boot animation from 2 cycles + 1500 ms branding hold down to 1 cycle + 400 ms.
+
+Note the OLED's `WAITING` just means "no app connected" (vs `CONNECTED` / `RELAY:n`) — it
+was reporting the truth; RX/RSSI were 0 because the radio really was deaf.
+
 ## Not yet verified / TODO
 
-- **Over-the-air mesh messaging** between real nodes — needs a second radio to test.
-  Meshtastic radio config is correct by spec (US LongFast 906.875 MHz / 250 kHz / SF11 / CR4/5).
+- **Nodes appearing in the Meshtastic app node list** — packets now decode and are queued
+  to the app (`[MT] decoded -> app`), but this was confirmed with no phone attached
+  (`decoded, no app connected`). Connect the app and confirm the node list populates.
+- **Transmit to another node** (RX is confirmed; TX not yet confirmed end-to-end).
 - **MeshCore messaging** to another MeshCore node — companion link works; on-air
-  send/receive path not exercised.
+  send/receive path not exercised. Note MeshCore (910.525 MHz) and Meshtastic
+  (906.875 MHz) are different channels — the radio can only listen to one at a time, so a
+  protocol has to be chosen; it can't bridge both simultaneously.
 - **Meshtastic PKC DMs** — the x25519 fix should make these work for the first time, but
   confirming needs a second node.
 - **Battery %** — only meaningful with a battery on the JST connector.

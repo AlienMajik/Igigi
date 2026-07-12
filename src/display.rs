@@ -841,7 +841,7 @@ where
 
     pub fn boot_animation(&mut self, delay_fn: &mut dyn FnMut(u32)) -> Result<(), DisplayError> {
 
-        for cycle in 0..2 {
+        for cycle in 0..1 {
             for phase in 0..8 {
                 self.display.clear();
 
@@ -863,14 +863,14 @@ where
                 self.display.flush()?;
 
 
-                let delay = if cycle == 1 { 120 } else { 80 };
+                let delay = if cycle == 1 { 120 } else { 40 };
                 delay_fn(delay);
             }
         }
 
 
         self.show_branding()?;
-        delay_fn(1500);
+        delay_fn(400);
 
         Ok(())
     }

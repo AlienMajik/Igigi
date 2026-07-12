@@ -1,6 +1,6 @@
 [package]
 name = "lunarcore"
-version = "1.2.1"
+version = "1.2.2"
 edition = "2021"
 authors = ["Yours App Team"]
 description = "LunarCore - Unified mesh firmware supporting MeshCore, Meshtastic, and RNode/Reticulum protocols"

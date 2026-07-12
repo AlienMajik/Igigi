@@ -395,6 +395,10 @@ where
             return Err(RadioError::InvalidConfig);
         }
 
+        // SetRfFrequency/SetModulationParams/SetPacketParams are only honoured in
+        // STDBY. Reconfiguring while the chip is in RX silently keeps the old
+        // parameters, so drop to standby first. Callers must re-arm RX afterwards.
+        self.set_standby()?;
 
         let freq_reg = ((config.frequency as u64 * (1 << 25)) / 32_000_000) as u32;
         self.write_command(&[
