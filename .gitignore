@@ -18,3 +18,8 @@ Thumbs.db
 # host-side crypto KAT build output
 /crypto-kat/target/
 /crypto-kat/Cargo.lock
+
+# RNS test venv + runtime state (tools/)
+/tools/rnsenv/
+/tools/rnsconfig/storage/
+/tools/rnsconfig/interfaces/

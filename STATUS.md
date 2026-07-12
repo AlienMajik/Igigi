@@ -32,6 +32,10 @@ espflash flash --after watchdog-reset target/xtensa-esp32s3-espidf/release/lunar
 - Logs appear on USB-C and the UART header; muted on USB while an app sends protocol data.
 - Linux: install the ModemManager-ignore udev rule (see README) or it grabs the port.
 
+**Debug tooling lives in [`tools/`](tools/README.md)** — boot-log monitor, AT smoke test,
+RNode KISS probe, and the Reticulum test rig. Start there; it encodes the board's quirks
+(watchdog-reset, `--port`, pyserial dtr/rts-before-open, the 30 s protocol latch).
+
 ## Crypto (fixed 2026-07-12)
 
 The hand-rolled curve25519 shipped **broken**. The RFC vectors were sitting right there in
