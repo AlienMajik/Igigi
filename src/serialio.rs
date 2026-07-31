@@ -75,7 +75,10 @@ pub fn unmute_logs() {
 pub fn maybe_unmute(now: u32) {
     if LOGS_MUTED.load(Ordering::SeqCst) {
         let last = LAST_USB_RX_MS.load(Ordering::Relaxed);
-        if last == 0 || now.wrapping_sub(last) > USB_LOG_MUTE_MS {
+        // Signed: `last` may be a few ms ahead of `now` when bytes arrived in
+        // the same main-loop iteration; unsigned underflow would unmute (and
+        // corrupt an active protocol stream with log bytes).
+        if last == 0 || (now.wrapping_sub(last) as i32) > USB_LOG_MUTE_MS as i32 {
             unmute_logs();
         }
     }

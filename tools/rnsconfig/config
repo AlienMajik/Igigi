@@ -11,8 +11,8 @@
     type = RNodeInterface
     interface_enabled = True
     port = /dev/ttyACM0
-    frequency = 914875000
+    frequency = 906875000
     bandwidth = 250000
     txpower = 14
-    spreadingfactor = 8
+    spreadingfactor = 11
     codingrate = 5

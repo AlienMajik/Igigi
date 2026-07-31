@@ -20,6 +20,16 @@ pub const MAX_DATA_SIZE: usize = 512;
 pub const MAX_FRAME_SIZE: usize = MAX_DATA_SIZE * 2 + 4;
 
 
+/// RNode OTA header: high nibble = random sequence, low nibble = flags.
+pub const OTA_FLAG_SPLIT: u8 = 0x01;
+
+/// Max payload bytes per LoRa fragment (255 minus the 1-byte OTA header).
+pub const OTA_MTU: usize = 254;
+
+/// Enough for MAX_DATA_SIZE (512) plus slack.
+pub const OTA_MAX_FRAGMENTS: usize = 4;
+
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum KissCommand {
@@ -376,6 +386,11 @@ impl KissParser {
                             data: self.data.clone(),
                         };
                         self.reset();
+                        // A FEND both closes this frame and opens the next:
+                        // hosts may separate frames with a single FEND, and
+                        // dropping to WaitStart here would lose every other
+                        // frame in such a stream.
+                        self.state = ParserState::WaitCommand;
                         return Some(frame);
                     }
                     FESC => {
@@ -678,6 +693,27 @@ pub struct RNodeHandler {
     airtime_limit: u32,
 
     airtime_limit_long: u32,
+
+    /// Board-level counters for the STAT_RX diagnostic (see process_frame).
+    debug_radio_rx: u32,
+
+    debug_radio_crc: u32,
+
+    debug_dio1: u32,
+
+    debug_chip_mode: u8,
+
+    /// Split-packet reassembly: sequence of the packet in progress + buffer.
+    rx_split_seq: Option<u8>,
+
+    rx_split_buf: Vec<u8, MAX_DATA_SIZE>,
+
+    /// Set whenever a host command changes `config` or the radio state.
+    /// The main loop polls this (take_config_dirty) and pushes the new
+    /// parameters into the SX1262 — storing them here alone leaves the
+    /// radio on stale parameters while every getter echoes the new ones,
+    /// which is invisible to RNS's validateRadioState().
+    config_dirty: bool,
 }
 
 impl RNodeHandler {
@@ -696,6 +732,13 @@ impl RNodeHandler {
             airtime_limit_long: 0,
             led_intensity: 64,
             airtime_limit: 0,
+            debug_radio_rx: 0,
+            debug_radio_crc: 0,
+            debug_dio1: 0,
+            debug_chip_mode: 0,
+            rx_split_seq: None,
+            rx_split_buf: Vec::new(),
+            config_dirty: false,
         }
     }
 
@@ -767,6 +810,7 @@ impl RNodeHandler {
                     self.config.frequency = u32::from_be_bytes([
                         frame.data[0], frame.data[1], frame.data[2], frame.data[3]
                     ]);
+                    self.config_dirty = true;
                 }
 
                 KissFrame::command_frame(RNodeCommand::Frequency, &self.config.frequency.to_be_bytes())
@@ -777,6 +821,7 @@ impl RNodeHandler {
                     self.config.bandwidth = u32::from_be_bytes([
                         frame.data[0], frame.data[1], frame.data[2], frame.data[3]
                     ]);
+                    self.config_dirty = true;
                 }
                 KissFrame::command_frame(RNodeCommand::Bandwidth, &self.config.bandwidth.to_be_bytes())
             }
@@ -786,6 +831,7 @@ impl RNodeHandler {
 
                     let power = (frame.data[0] as i8).max(-9).min(22);
                     self.config.tx_power = power;
+                    self.config_dirty = true;
                 }
                 KissFrame::command_frame(RNodeCommand::TxPower, &[self.config.tx_power as u8])
             }
@@ -796,6 +842,7 @@ impl RNodeHandler {
                     self.config.spreading_factor = sf;
 
                     self.config.ldro = self.config.should_enable_ldro();
+                    self.config_dirty = true;
                 }
                 KissFrame::command_frame(RNodeCommand::SpreadingFactor, &[self.config.spreading_factor])
             }
@@ -804,6 +851,7 @@ impl RNodeHandler {
                 if frame.data.len() >= 1 && !self.locked {
                     let cr = frame.data[0].max(5).min(8);
                     self.config.coding_rate = cr;
+                    self.config_dirty = true;
                 }
                 KissFrame::command_frame(RNodeCommand::CodingRate, &[self.config.coding_rate])
             }
@@ -811,6 +859,7 @@ impl RNodeHandler {
             Some(RNodeCommand::PreambleLength) => {
                 if frame.data.len() >= 2 && !self.locked {
                     self.config.preamble_length = u16::from_be_bytes([frame.data[0], frame.data[1]]);
+                    self.config_dirty = true;
                 }
                 KissFrame::command_frame(RNodeCommand::PreambleLength, &self.config.preamble_length.to_be_bytes())
             }
@@ -818,6 +867,7 @@ impl RNodeHandler {
             Some(RNodeCommand::SyncWord) => {
                 if frame.data.len() >= 1 && !self.locked {
                     self.config.sync_word = frame.data[0];
+                    self.config_dirty = true;
                 }
                 KissFrame::command_frame(RNodeCommand::SyncWord, &[self.config.sync_word])
             }
@@ -825,6 +875,7 @@ impl RNodeHandler {
             Some(RNodeCommand::CrcMode) => {
                 if frame.data.len() >= 1 && !self.locked {
                     self.config.crc_enabled = frame.data[0] != 0;
+                    self.config_dirty = true;
                 }
                 KissFrame::command_frame(RNodeCommand::CrcMode, &[if self.config.crc_enabled { 1 } else { 0 }])
             }
@@ -832,6 +883,7 @@ impl RNodeHandler {
             Some(RNodeCommand::ImplicitHeader) => {
                 if frame.data.len() >= 1 && !self.locked {
                     self.config.implicit_header = frame.data[0] != 0;
+                    self.config_dirty = true;
                 }
                 KissFrame::command_frame(RNodeCommand::ImplicitHeader, &[if self.config.implicit_header { 1 } else { 0 }])
             }
@@ -839,6 +891,7 @@ impl RNodeHandler {
             Some(RNodeCommand::Ldro) => {
                 if frame.data.len() >= 1 && !self.locked {
                     self.config.ldro = frame.data[0] != 0;
+                    self.config_dirty = true;
                 }
                 KissFrame::command_frame(RNodeCommand::Ldro, &[if self.config.ldro { 1 } else { 0 }])
             }
@@ -853,6 +906,7 @@ impl RNodeHandler {
                     } else {
                         RNodeState::Offline
                     };
+                    self.config_dirty = true;
                 }
                 KissFrame::command_frame(
                     RNodeCommand::RadioState,
@@ -917,11 +971,25 @@ impl RNodeHandler {
 
 
             Some(RNodeCommand::StatRx) => {
-                KissFrame::command_frame(RNodeCommand::StatRx, &self.stats.rx_count.to_be_bytes())
+                // Diagnostic extension: [rnode_rx(4), radio_rx(4), radio_crc_err(4),
+                // dio1_irqs(4)] -- board-level counters injected by the main loop
+                // via set_debug_counters(), for probing the RX chain end to end.
+                let mut out = [0u8; 17];
+                out[..4].copy_from_slice(&self.stats.rx_count.to_be_bytes());
+                out[4..8].copy_from_slice(&self.debug_radio_rx.to_be_bytes());
+                out[8..12].copy_from_slice(&self.debug_radio_crc.to_be_bytes());
+                out[12..16].copy_from_slice(&self.debug_dio1.to_be_bytes());
+                out[16] = self.debug_chip_mode;
+                KissFrame::command_frame(RNodeCommand::StatRx, &out)
             }
 
             Some(RNodeCommand::StatTx) => {
-                KissFrame::command_frame(RNodeCommand::StatTx, &self.stats.tx_count.to_be_bytes())
+                // [count_be32, total_bytes_be32]: byte total is diagnostic --
+                // it exposes payload truncation between KISS parse and radio.
+                let mut out = [0u8; 8];
+                out[..4].copy_from_slice(&self.stats.tx_count.to_be_bytes());
+                out[4..].copy_from_slice(&(self.stats.tx_bytes as u32).to_be_bytes());
+                KissFrame::command_frame(RNodeCommand::StatTx, &out)
             }
 
             Some(RNodeCommand::StatRssi) => {
@@ -1052,17 +1120,81 @@ impl RNodeHandler {
     /// the old DataRssi(0xFE) frame -- with RSSI/SNR appended to the payload -- was
     /// silently discarded by Reticulum. RSSI and SNR go in their own stat frames,
     /// the way real RNode firmware reports them.
-    pub fn process_lora_packet(&mut self, data: &[u8], rssi: i16, snr: i8) -> KissFrame {
+    /// Parse an over-the-air RNode packet. Real RNode firmware prepends one
+    /// header byte to every LoRa payload: high nibble = random sequence, low
+    /// nibble = flags (FLAG_SPLIT for all fragments of a split packet except
+    /// the last, which carries the same sequence with the flag clear).
+    /// Returns a CMD_DATA frame when a complete packet is available; None
+    /// while buffering fragments of a split packet.
+    pub fn process_lora_packet(&mut self, data: &[u8], rssi: i16, snr: i8) -> Option<KissFrame> {
         self.stats.rx_count += 1;
         self.stats.rx_bytes += data.len() as u64;
         self.stats.last_rssi = rssi;
         self.stats.last_snr = snr;
 
-        let mut frame = KissFrame::new(KissCommand::DataFrame as u8);
-        for &b in data {
-            let _ = frame.data.push(b);
+        if data.is_empty() {
+            return None;
         }
-        frame
+        let header = data[0];
+        let sequence = header >> 4;
+        let split = header & OTA_FLAG_SPLIT != 0;
+        let payload = &data[1..];
+
+        if split {
+            // First or middle fragment.
+            if self.rx_split_seq != Some(sequence) {
+                self.rx_split_buf.clear();
+                self.rx_split_seq = Some(sequence);
+            }
+            if self.rx_split_buf.extend_from_slice(payload).is_err() {
+                // Oversized reassembly -- drop the whole packet.
+                self.rx_split_buf.clear();
+                self.rx_split_seq = None;
+            }
+            return None;
+        }
+
+        let mut frame = KissFrame::new(KissCommand::DataFrame as u8);
+        if self.rx_split_seq.take() == Some(sequence) {
+            // Final fragment of a split packet.
+            let _ = self.rx_split_buf.extend_from_slice(payload);
+            for &b in &self.rx_split_buf {
+                let _ = frame.data.push(b);
+            }
+            self.rx_split_buf.clear();
+        } else {
+            // Ordinary single-fragment packet. A dangling reassembly from a
+            // different sequence is stale -- discard it.
+            self.rx_split_buf.clear();
+            for &b in payload {
+                let _ = frame.data.push(b);
+            }
+        }
+        Some(frame)
+    }
+
+    /// Build the OTA fragments for a host payload: each fragment is
+    /// [header][chunk], chunks of at most OTA_MTU bytes, one shared random
+    /// sequence, FLAG_SPLIT on every fragment except the last.
+    pub fn make_ota_fragments(
+        &mut self,
+        data: &[u8],
+    ) -> heapless::Vec<heapless::Vec<u8, 255>, OTA_MAX_FRAGMENTS> {
+        let mut fragments = heapless::Vec::new();
+        let sequence = (self.next_random() as u8) & 0xF0;
+        let mut chunks = data.chunks(OTA_MTU).peekable();
+        while let Some(chunk) = chunks.next() {
+            let mut frag = heapless::Vec::new();
+            let flags = if chunks.peek().is_some() { OTA_FLAG_SPLIT } else { 0 };
+            let _ = frag.push(sequence | flags);
+            if frag.extend_from_slice(chunk).is_err() {
+                break;
+            }
+            if fragments.push(frag).is_err() {
+                break;
+            }
+        }
+        fragments
     }
 
 
@@ -1144,6 +1276,23 @@ impl RNodeHandler {
 
     pub fn identity(&self) -> &RNodeIdentity {
         &self.identity
+    }
+
+
+    pub fn set_debug_counters(&mut self, radio_rx: u32, radio_crc: u32, dio1: u32, chip_mode: u8) {
+        self.debug_radio_rx = radio_rx;
+        self.debug_radio_crc = radio_crc;
+        self.debug_dio1 = dio1;
+        self.debug_chip_mode = chip_mode;
+    }
+
+
+    /// True once, after any host command changed the radio config or state.
+    /// The caller must react by pushing `config()` into the actual radio.
+    pub fn take_config_dirty(&mut self) -> bool {
+        let dirty = self.config_dirty;
+        self.config_dirty = false;
+        dirty
     }
 
 

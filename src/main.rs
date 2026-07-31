@@ -61,7 +61,7 @@ pub enum DecryptResult {
     },
 }
 
-const FIRMWARE_VERSION: &str = "LunarCore v1.2.4";
+const FIRMWARE_VERSION: &str = "LunarCore v1.2.5";
 const BAUD_RATE: u32 = 115200;
 const RX_BUFFER_SIZE: usize = 512;
 const DEFAULT_FREQUENCY: u32 = 915_000_000;
@@ -1047,13 +1047,16 @@ where
                         62_500 => 0x03,
                         _ => 0x04,
                     },
-                    coding_rate: cfg.coding_rate.saturating_sub(4),
+                    coding_rate: cfg.coding_rate.saturating_sub(4).clamp(1, 4),
                     tx_power: cfg.tx_power,
-                    sync_word: 0x12,
-                    preamble_length: 8,
-                    crc_enabled: true,
-                    implicit_header: false,
-                    ldro: cfg.spreading_factor >= 11,
+                    sync_word: cfg.sync_word,
+                    preamble_length: cfg.preamble_length,
+                    crc_enabled: cfg.crc_enabled,
+                    implicit_header: cfg.implicit_header,
+                    // Tracks the host-commanded value; the SF setter also
+                    // recomputes it via should_enable_ldro() (symbol time
+                    // >= 16 ms), matching RNode firmware.
+                    ldro: cfg.ldro,
                 }
             }
             _ => return,
@@ -1271,25 +1274,47 @@ where
     }
 
     fn handle_rnode_frame(&mut self, frame: &KissFrame, uart: &SerialIo) {
+        let chip_mode = self.radio.get_status().map(|(m, _)| m).unwrap_or(0xFF);
+        self.rnode.set_debug_counters(
+            self.stats.rx_packets,
+            self.stats.rx_errors,
+            DIO1_COUNT.load(Ordering::Relaxed),
+            chip_mode,
+        );
         if let Some(response) = self.rnode.process_frame(frame) {
             let encoded = response.encode();
             let _ = uart.write(&encoded);
         }
+        // RNS sends freq/bw/sf/cr, then RADIO_STATE(1). Storing them in
+        // rnode.config alone leaves the SX1262 on stale parameters while
+        // every getter echoes the new ones -- validateRadioState() passes
+        // and the radio is on the wrong frequency (deaf, and TXing where
+        // nobody listens). Push the config into the radio once online;
+        // parameter changes while online reconfigure immediately.
+        if self.rnode.take_config_dirty() && self.rnode.is_online() {
+            self.configure_radio_for_protocol(Protocol::RNode);
+        }
         if frame.command == KissCommand::DataFrame as u8 {
-            if let Some(tx_data) = self.rnode.get_tx_data(frame) {
+            if self.rnode.get_tx_data(frame).is_some() {
+                // Real RNode prepends a 1-byte OTA header (sequence + split
+                // flag) to every LoRa payload and splits at 254 bytes; without
+                // it a real RNode strips the first payload byte as "header".
+                let fragments = self.rnode.make_ota_fragments(&frame.data);
                 self.rx_active = false;
-                match self.radio.transmit(tx_data) {
-                    Ok(()) => {
-                        self.stats.tx_packets += 1;
-                        let _ = self.radio.start_rx(0);
-                        self.rx_active = true;
+                let mut ok = true;
+                for frag in &fragments {
+                    if self.radio.transmit(frag).is_err() {
+                        ok = false;
+                        break;
                     }
-                    Err(_) => {
-                        self.stats.tx_errors += 1;
-                        if self.radio.start_rx(0).is_ok() {
-                            self.rx_active = true;
-                        }
-                    }
+                }
+                if ok {
+                    self.stats.tx_packets += 1;
+                } else {
+                    self.stats.tx_errors += 1;
+                }
+                if self.radio.start_rx(0).is_ok() {
+                    self.rx_active = true;
                 }
             }
         }
@@ -1366,13 +1391,16 @@ where
             Protocol::RNode => {
                 // Packet first as CMD_DATA, then RSSI/SNR as their own stat frames --
                 // that is how RNode firmware reports them and what RNS parses.
-                let frame = self.rnode.process_lora_packet(data, rssi, snr);
-                let _ = uart.write(&frame.encode());
-                if let Some(f) = self.rnode.rssi_frame() {
-                    let _ = uart.write(&f.encode());
-                }
-                if let Some(f) = self.rnode.snr_frame() {
-                    let _ = uart.write(&f.encode());
+                // process_lora_packet strips the RNode OTA header and returns
+                // None while a split packet is still being reassembled.
+                if let Some(frame) = self.rnode.process_lora_packet(data, rssi, snr) {
+                    let _ = uart.write(&frame.encode());
+                    if let Some(f) = self.rnode.rssi_frame() {
+                        let _ = uart.write(&f.encode());
+                    }
+                    if let Some(f) = self.rnode.snr_frame() {
+                        let _ = uart.write(&f.encode());
+                    }
                 }
             }
             _ => {
@@ -1989,10 +2017,16 @@ fn run_lunarcore() -> ! {
 
         {
             let ble_now = lunarcore.ble.connection_count();
+            // Signed comparison: bytes processed this iteration set
+            // last_serial_rx to a millis() taken AFTER `now` was captured, so
+            // the unsigned difference underflowed to ~4 billion and this
+            // "reset after 30s idle" fired on nearly every frame received --
+            // each reset re-detected the protocol and reconfigured the radio
+            // (~40 ms in standby), aborting any LoRa reception in progress.
             if lunarcore.serial_protocol != Protocol::Unknown
                 && ble_now == 0
                 && lunarcore.last_serial_rx > 0
-                && now.wrapping_sub(lunarcore.last_serial_rx) > 30_000
+                && (now.wrapping_sub(lunarcore.last_serial_rx) as i32) > 30_000
             {
                 log::info!("Serial idle 30s, resetting protocol");
                 lunarcore.reset_protocol();
@@ -2005,7 +2039,7 @@ fn run_lunarcore() -> ! {
                 // gets fresh protocol detection.
                 lunarcore.meshcore_companion.active = false;
                 if lunarcore.last_serial_rx == 0
-                    || now.wrapping_sub(lunarcore.last_serial_rx) > 5_000
+                    || (now.wrapping_sub(lunarcore.last_serial_rx) as i32) > 5_000
                 {
                     log::info!("BLE disconnected, resetting protocol");
                     lunarcore.reset_protocol();

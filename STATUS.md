@@ -1,6 +1,73 @@
 # LunarCore — Working State & TODO
 
-Snapshot: 2026-07-31. Firmware **v1.2.4**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
+Snapshot: 2026-07-31. Firmware **v1.2.5**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
+
+## v1.2.5 (2026-07-31): Reticulum RX PROVEN over the air (two-node test)
+
+First true two-node test (LunarCore vs a second Heltec V4 running real RNode
+firmware `heltec32v4pa`): **3/3 Reticulum announces sent by the real RNode were
+received over the air, decoded, and cryptographically validated by RNS** via
+LunarCore at 906.875 MHz / SF11 / 250 kHz. The reverse direction was verified
+byte-perfect at the raw-KISS level (8/8 indexed frames). Four real bugs found
+and fixed on the way — v1.2.3's "TX verified" was only the TX counter; the
+radio had been transmitting on the wrong frequency all along:
+
+1. **RNS config commands never reached the SX1262** (`rnode.rs`). Frequency/
+   BW/SF/CR setters only stored values in RAM (getters echoed them back, so
+   `validateRadioState()` passed) while the radio stayed on the 868.1 MHz
+   defaults applied at KISS-detect. Fixed with a `config_dirty` flag: the main
+   loop pushes the config into the radio when RADIO_STATE goes online and on
+   any later change (`take_config_dirty()` + `configure_radio_for_protocol`).
+2. **Missing RNode OTA header.** Real RNode firmware wraps every LoRa payload
+   in a 1-byte header (high nibble = random sequence, low nibble = flags,
+   FLAG_SPLIT 0x01; fragments share the sequence, last one has flag clear;
+   254-byte fragment MTU). We sent bare payloads (so a real RNode stripped our
+   first byte as "header") and passed the header up to RNS as data (so every
+   received packet was one byte long-and-garbled). `make_ota_fragments()` /
+   `process_lora_packet()` now implement the header + split reassembly.
+3. **"Serial idle 30s" protocol reset fired on nearly every received frame**
+   (`main.rs`). `last_serial_rx` is stamped *after* the loop captured `now`,
+   so `now - last` underflowed u32 and the 30 s idle reset triggered
+   constantly — each reset re-detected the protocol and reconfigured the
+   radio (~40 ms of standby), aborting LoRa receptions in progress and eating
+   host frames (the "2 of 3 frames lost" pattern). Fixed with signed
+   comparisons here, in the BLE-disconnect path, and in `maybe_unmute`.
+4. **KISS parser lost every other frame when frames share a FEND.** After a
+   closing FEND the parser reset to WaitStart (requiring a second FEND);
+   hosts that separate frames with a single FEND lost the next frame. The
+   closing FEND now doubles as the next frame's opener.
+
+**Regression guard:** `crypto-kat` now also compiles `rnode.rs` for the host
+(`#[path]`, same trick as the crypto): 9 tests cover KISS parsing (167-byte
+frames, escape-heavy payloads, shared-FEND streams) and the OTA header
+(roundtrip, split reassembly, stale-fragment discard). `cd crypto-kat &&
+cargo test` = 43 tests total. This closes the "rnode.rs has no runnable
+tests" TODO — and yes, it caught exactly the class of bug it was built for.
+
+**Debug rig:** `tools/rawkiss.py` (raw KISS driver: configure/listen/send/
+stats with FREQ/SF/BW/TXP env overrides, indexed burst frames, and a
+diagnostic STAT_RX reply `[rnode_rx, radio_rx, crc_errs, dio1, chip_mode]`),
+`tools/rx_watch.py` + `tools/rnsannounce.py <configdir>` for the two-node RNS
+test, `tools/rnsconfig-realrnode/` for the second board.
+
+### Open RF questions (not protocol bugs)
+
+- RX at 914.875 MHz / SF8 was erratic in bench tests (0–2 of 8 at point-blank
+  range) while 906.875 / SF11 ran at 75–100%, and TX was 8/8 in every config.
+  Successful receptions report RSSI ≈ 0 dBm (bogus) with sane SNR. Boards were
+  ~inches apart — retest with a few meters of separation and check antenna
+  seating before suspecting the FEM RX path. RNS configs in `tools/` pinned to
+  906.875/SF11 for now.
+- The DIO1 ISR fires only once per boot (esp-idf one-shot interrupt is never
+  re-enabled), so `process_radio_events`' PACKET_PENDING/TX_COMPLETE path is
+  dead after the first event; the 1 ms main-loop IRQ poll is what actually
+  services the radio. Works, but the ISR should re-enable or be removed.
+- The repeater relayed received RNode packets back on air during the announce
+  test (the real RNode's RX counter showed our relayed copies). Reticulum has
+  its own transport layer — the repeater should probably not relay when the
+  LoRa protocol is RNode.
+- `STAT_RX`/`STAT_TX` replies currently carry extended diagnostic payloads
+  (16–17 bytes instead of 4); revert to stock RNode sizes if a host chokes.
 
 ## v1.2.4 (2026-07-31): per-protocol display theming
 

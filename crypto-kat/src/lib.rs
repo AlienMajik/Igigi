@@ -10,6 +10,13 @@ pub mod ed25519;
 #[path = "../../src/crypto/x25519.rs"]
 pub mod x25519;
 
+/// rnode.rs refers to `crate::crypto::sha256`; mirror that layout so the real
+/// source compiles unmodified on the host (same trick as the crypto modules).
+pub mod crypto;
+
+#[path = "../../src/rnode.rs"]
+pub mod rnode;
+
 /// ed25519.rs refers to this as `super::constant_time_eq`; mirrors src/crypto/mod.rs.
 #[inline]
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
