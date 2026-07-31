@@ -1,0 +1,22 @@
+# RNS instance for the REAL RNode board (the second Heltec V4).
+# Radio params must be IDENTICAL to tools/rnsconfig/config (the LunarCore
+# instance) or the two nodes won't hear each other.
+[reticulum]
+  enable_transport = False
+  share_instance = No
+  panic_on_interface_error = No
+
+[logging]
+  loglevel = 6
+
+[interfaces]
+  [[Real RNode]]
+    type = RNodeInterface
+    interface_enabled = True
+    # Adjust after plugging in: ls /dev/serial/by-id/ to tell the boards apart
+    port = /dev/ttyACM1
+    frequency = 914875000
+    bandwidth = 250000
+    txpower = 14
+    spreadingfactor = 8
+    codingrate = 5
