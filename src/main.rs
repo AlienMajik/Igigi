@@ -61,7 +61,7 @@ pub enum DecryptResult {
     },
 }
 
-const FIRMWARE_VERSION: &str = "LunarCore v1.2.3";
+const FIRMWARE_VERSION: &str = "LunarCore v1.2.4";
 const BAUD_RATE: u32 = 115200;
 const RX_BUFFER_SIZE: usize = 512;
 const DEFAULT_FREQUENCY: u32 = 915_000_000;
@@ -956,6 +956,53 @@ where
         }
     }
 
+    /// Which protocol "skin" the OLED should show right now. A MeshCore
+    /// companion session or a BLE Meshtastic client claims the screen even
+    /// though `serial_protocol` stays Unknown for them.
+    fn display_screen(&self) -> display::ProtocolScreen {
+        if self.meshcore_companion.active {
+            return display::ProtocolScreen::MeshCore;
+        }
+        match self.serial_protocol {
+            Protocol::MeshCore => display::ProtocolScreen::MeshCore,
+            Protocol::Meshtastic => display::ProtocolScreen::Meshtastic,
+            Protocol::RNode => display::ProtocolScreen::RNode,
+            Protocol::AtCommand => display::ProtocolScreen::AtConsole,
+            Protocol::Unknown => {
+                if self.ble.has_meshtastic_client() {
+                    display::ProtocolScreen::Meshtastic
+                } else {
+                    display::ProtocolScreen::LunarCore
+                }
+            }
+        }
+    }
+
+    /// Current radio tuning for the status screen: (freq kHz, SF, BW kHz).
+    /// Mirrors what configure_radio_for_protocol() / the companion path set.
+    fn display_radio_params(&self) -> (u32, u8, u16) {
+        if self.meshcore_companion.active {
+            return (
+                self.meshcore_companion.freq_hz / 1000,
+                self.meshcore_companion.spreading_factor,
+                (self.meshcore_companion.bandwidth_hz / 1000) as u16,
+            );
+        }
+        match self.router.lora_protocol() {
+            Protocol::MeshCore => (910_525, 11, 250),
+            Protocol::RNode => {
+                let cfg = self.rnode.config();
+                (
+                    cfg.frequency / 1000,
+                    cfg.spreading_factor,
+                    (cfg.bandwidth / 1000) as u16,
+                )
+            }
+            // Boot default and the Meshtastic path are both LongFast.
+            _ => (906_875, 11, 250),
+        }
+    }
+
     fn configure_radio_for_protocol(&mut self, protocol: Protocol) {
         let config = match protocol {
             // MeshCore US default: 910.525 MHz, SF11, 250 kHz, CR 4/5.
@@ -1787,6 +1834,11 @@ fn run_lunarcore() -> ! {
     let mut last_second = 0u32;
     let mut battery_check_interval = 0u32;
 
+    // Per-protocol display theming: show a branded splash when the active
+    // protocol changes, and hold it briefly before status updates resume.
+    let mut shown_screen = display::ProtocolScreen::LunarCore;
+    let mut splash_hold_until = 0u32;
+
     let mut current_irq: u16 = 0;
     let mut last_nonzero_irq: u16 = 0;
 
@@ -1962,34 +2014,41 @@ fn run_lunarcore() -> ! {
             lunarcore.prev_ble_connections = ble_now;
         }
 
+        // Protocol changed -> branded splash for the newly active protocol.
+        {
+            let screen = lunarcore.display_screen();
+            if screen != shown_screen {
+                shown_screen = screen;
+                if screen != display::ProtocolScreen::LunarCore {
+                    let _ = status_display.show_protocol_splash(screen, "");
+                    splash_hold_until = now.wrapping_add(1800);
+                    log::info!("[OLED] {} screen active", screen.title());
+                }
+            }
+        }
+
         let current_second = now / 1000;
         if current_second > last_second {
             last_second = current_second;
             lunarcore.stats.uptime_seconds = current_second;
-            if current_second % 2 == 0 {
-                let protocol_name = match lunarcore.serial_protocol {
-                    Protocol::MeshCore => "MeshCore",
-                    Protocol::Meshtastic => "Meshtastic",
-                    Protocol::RNode => "RNode/KISS",
-                    Protocol::AtCommand => "AT Command",
-                    Protocol::Unknown => {
-                        if lunarcore.ble.has_meshtastic_client() {
-                            "Meshtastic"
-                        } else {
-                            "Detecting..."
-                        }
-                    }
-                };
+            let splash_showing = (now.wrapping_sub(splash_hold_until) as i32) < 0;
+            if current_second % 2 == 0 && !splash_showing {
+                let (freq_khz, sf, bw_khz) = lunarcore.display_radio_params();
                 let (chip_mode, _cmd_status) = lunarcore.radio.get_status().unwrap_or((0, 0));
                 let device_errors = lunarcore.radio.get_errors().unwrap_or(0);
                 let status = display::StatusContent {
-                    protocol: protocol_name,
+                    screen: shown_screen,
+                    freq_khz,
+                    sf,
+                    bw_khz,
                     node_id: lunarcore.identity.node_id,
                     battery_pct: lunarcore.battery.percentage,
                     rx_count: lunarcore.stats.rx_packets,
                     tx_count: lunarcore.stats.tx_packets,
                     rssi: lunarcore.stats.last_rssi,
-                    connected: lunarcore.serial_protocol != Protocol::Unknown,
+                    connected: lunarcore.serial_protocol != Protocol::Unknown
+                        || lunarcore.meshcore_companion.active
+                        || lunarcore.ble.has_meshtastic_client(),
                     irq_status: current_irq,
                     last_irq: last_nonzero_irq,
                     dio1_count: DIO1_COUNT.load(Ordering::Relaxed),

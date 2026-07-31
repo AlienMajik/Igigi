@@ -1,6 +1,34 @@
 # LunarCore — Working State & TODO
 
-Snapshot: 2026-07-12. Firmware **v1.2.3**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
+Snapshot: 2026-07-31. Firmware **v1.2.4**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
+
+## v1.2.4 (2026-07-31): per-protocol display theming
+
+The OLED now shows which firmware personality is active instead of one generic
+debug screen:
+
+- **Branded splash on protocol activation** — when a protocol latches (app
+  connects over BLE, or serial detection fires), the display shows that
+  protocol's 24x24 icon + name + tagline for ~1.8 s: Meshtastic (node-M),
+  MeshCore (hexagon + core), RNode (Reticulum reticle), AT (terminal box).
+  Logged as `[OLED] <NAME> screen active`.
+- **Themed status screen** — inverted title banner with the active protocol's
+  name, plus a live radio-tuning line (`906.875MHz SF11 250k`) that follows
+  whatever the radio is actually configured for (companion/RNode params
+  included). LINKED/WAITING/RLY:n status now also counts BLE clients (before,
+  a BLE-connected phone still showed "WAITING").
+- Screen selection: MeshCore companion session or BLE Meshtastic client claims
+  the screen even though `serial_protocol` stays Unknown for those paths;
+  otherwise the latched serial protocol; else the LunarCore default screen.
+- Implementation: `display.rs` (`ProtocolScreen`, `show_protocol_splash`,
+  inverted-text banner), `main.rs` (`display_screen()`,
+  `display_radio_params()`, splash hold in the main loop).
+
+Reference firmware images now live in-repo for the second Heltec V4 (interop
+testing): `Meshcore firmware/` (v1.16.0 heltec_v4 — flashable on the V4),
+`RNode firmware/` (heltec32v4pa — flashable on the V4), and
+`Meshtastic firmware/` (**esp32c3/HT62 build — wrong chip for the V4**; fetch
+`firmware-heltec-v4-*` from Meshtastic releases instead).
 
 ## What works (verified on hardware + phone)
 

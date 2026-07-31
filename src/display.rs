@@ -355,6 +355,11 @@ where
 
 
     pub fn draw_char(&mut self, x: usize, y: usize, c: char) -> usize {
+        self.draw_char_polarity(x, y, c, false)
+    }
+
+    /// `inverted` draws dark glyphs on a lit background (for banner bars).
+    fn draw_char_polarity(&mut self, x: usize, y: usize, c: char, inverted: bool) -> usize {
         let c = c as u8;
         if c < 32 || c > 95 + 32 {
             return 0;
@@ -370,7 +375,7 @@ where
             let bits = FONT_5X7[idx + col];
             for row in 0..7 {
                 let on = (bits >> row) & 1 != 0;
-                self.set_pixel(x + col, y + row, on);
+                self.set_pixel(x + col, y + row, on != inverted);
             }
         }
 
@@ -385,6 +390,17 @@ where
                 break;
             }
             cx += self.draw_char(cx, y, c);
+        }
+    }
+
+
+    pub fn draw_text_inverted(&mut self, x: usize, y: usize, text: &str) {
+        let mut cx = x;
+        for c in text.chars() {
+            if cx >= DISPLAY_WIDTH {
+                break;
+            }
+            cx += self.draw_char_polarity(cx, y, c, true);
         }
     }
 
@@ -451,9 +467,62 @@ pub struct StatusDisplay<I2C> {
 }
 
 
+/// Which protocol "skin" the OLED shows. Each active protocol gets its own
+/// splash + themed status screen so you can tell at a glance what the node
+/// is currently speaking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtocolScreen {
+    LunarCore,
+    MeshCore,
+    Meshtastic,
+    RNode,
+    AtConsole,
+}
+
+impl ProtocolScreen {
+    pub fn title(&self) -> &'static str {
+        match self {
+            ProtocolScreen::LunarCore => "LUNARCORE",
+            ProtocolScreen::MeshCore => "MESHCORE",
+            ProtocolScreen::Meshtastic => "MESHTASTIC",
+            ProtocolScreen::RNode => "RNODE",
+            ProtocolScreen::AtConsole => "AT CONSOLE",
+        }
+    }
+
+    pub fn tagline(&self) -> &'static str {
+        match self {
+            ProtocolScreen::LunarCore => "Unified Mesh",
+            ProtocolScreen::MeshCore => "Companion Radio",
+            ProtocolScreen::Meshtastic => "LongFast US",
+            ProtocolScreen::RNode => "Reticulum",
+            ProtocolScreen::AtConsole => "Serial Console",
+        }
+    }
+
+    fn icon(&self) -> &'static [u8; 72] {
+        match self {
+            ProtocolScreen::LunarCore => &MOON_PHASES[3],
+            ProtocolScreen::MeshCore => &ICON_MESHCORE,
+            ProtocolScreen::Meshtastic => &ICON_MESHTASTIC,
+            ProtocolScreen::RNode => &ICON_RNODE,
+            ProtocolScreen::AtConsole => &ICON_TERMINAL,
+        }
+    }
+}
+
+
 pub struct StatusContent {
 
-    pub protocol: &'static str,
+    pub screen: ProtocolScreen,
+
+    /// Current radio tuning, for the params line: frequency in kHz,
+    /// spreading factor, bandwidth in kHz.
+    pub freq_khz: u32,
+
+    pub sf: u8,
+
+    pub bw_khz: u16,
 
     pub node_id: u32,
 
@@ -523,51 +592,53 @@ where
     pub fn show_status(&mut self, status: &StatusContent) -> Result<(), DisplayError> {
         self.display.clear();
 
-
-        self.display.draw_text(0, 0, status.protocol);
-
-
+        // Inverted banner: protocol name left, battery right.
+        self.display.fill_rect(0, 0, DISPLAY_WIDTH, 9, true);
+        self.display.draw_text_inverted(2, 1, status.screen.title());
         let batt_str = format_battery(status.battery_pct);
-        self.display.draw_text(DISPLAY_WIDTH - 24, 0, &batt_str);
+        self.display.draw_text_inverted(
+            DISPLAY_WIDTH - 2 - batt_str.len() * 6, 1, &batt_str);
 
 
-        self.display.draw_hline(0, 9, DISPLAY_WIDTH, true);
-
-
-        self.display.draw_text(0, 12, "ID:");
+        self.display.draw_text(0, 12, "ID");
         let id_str = format_hex32(status.node_id);
-        self.display.draw_text(24, 12, &id_str);
-
-
-        self.display.draw_text(0, 22, "RX:");
-        let rx_str = format_u32(status.rx_count);
-        self.display.draw_text(24, 22, &rx_str);
-
-        self.display.draw_text(64, 22, "TX:");
-        let tx_str = format_u32(status.tx_count);
-        self.display.draw_text(88, 22, &tx_str);
-
-
-        self.display.draw_text(0, 32, "RSSI:");
-        let rssi_str = format_i16(status.rssi);
-        self.display.draw_text(36, 32, &rssi_str);
-        self.display.draw_text(72, 32, "dBm");
-
-
-        self.display.draw_text(0, 44, "Status:");
+        self.display.draw_text(18, 12, &id_str);
         if status.connected {
-            self.display.draw_text(48, 44, "CONNECTED");
+            self.display.draw_text(74, 12, "LINKED");
         } else if status.repeater_active {
-
-            self.display.draw_text(48, 44, "RELAY:");
+            self.display.draw_text(74, 12, "RLY:");
             let count_str = format_u32(status.relay_count);
-            self.display.draw_text(84, 44, &count_str);
+            self.display.draw_text(98, 12, &count_str);
         } else {
-            self.display.draw_text(48, 44, "WAITING");
+            self.display.draw_text(74, 12, "WAITING");
         }
 
+        // Radio tuning line, e.g. "906.875MHz SF11 250k"
+        let freq_str = format_freq_khz(status.freq_khz);
+        self.display.draw_text(0, 22, &freq_str);
+        self.display.draw_text(66, 22, "SF");
+        let sf_str = format_u32(status.sf as u32);
+        self.display.draw_text(78, 22, &sf_str);
+        let bw_str = format_u32(status.bw_khz as u32);
+        self.display.draw_text(94, 22, &bw_str);
+        self.display.draw_text(94 + bw_str.len() * 6, 22, "k");
 
-        self.display.draw_hline(0, 46, DISPLAY_WIDTH, true);
+
+        self.display.draw_text(0, 32, "RX");
+        let rx_str = format_u32(status.rx_count);
+        self.display.draw_text(18, 32, &rx_str);
+
+        self.display.draw_text(52, 32, "TX");
+        let tx_str = format_u32(status.tx_count);
+        self.display.draw_text(70, 32, &tx_str);
+
+        let rssi_str = format_i16(status.rssi);
+        let rssi_x = DISPLAY_WIDTH - 18 - rssi_str.len() * 6;
+        self.display.draw_text(rssi_x, 32, &rssi_str);
+        self.display.draw_text(DISPLAY_WIDTH - 18, 32, "dBm");
+
+
+        self.display.draw_hline(0, 44, DISPLAY_WIDTH, true);
 
 
         self.display.draw_text(0, 48, "M:");
@@ -587,6 +658,39 @@ where
         self.display.draw_text(60, 56, "LAST:");
         let last_str = format_hex16(status.last_irq);
         self.display.draw_text(90, 56, &last_str);
+
+        self.display.flush()
+    }
+
+
+    /// Branded full-screen splash shown when a protocol becomes active:
+    /// protocol icon, name, and a context line (e.g. the radio tuning).
+    pub fn show_protocol_splash(
+        &mut self,
+        screen: ProtocolScreen,
+        subtitle: &str,
+    ) -> Result<(), DisplayError> {
+        self.display.clear();
+
+        let icon_x = (DISPLAY_WIDTH - 24) / 2;
+        self.display.draw_bitmap_24x24(icon_x, 3, screen.icon());
+
+        self.display.draw_text_centered(33, screen.title());
+
+        let subtitle = if subtitle.is_empty() { screen.tagline() } else { subtitle };
+        self.display.draw_text_centered(45, subtitle);
+
+        // Corner ticks instead of a full frame -- lighter look.
+        for &(x, y) in &[(0usize, 0usize), (DISPLAY_WIDTH - 8, 0)] {
+            self.display.draw_hline(x, y, 8, true);
+        }
+        for &(x, y) in &[(0usize, 63usize), (DISPLAY_WIDTH - 8, 63)] {
+            self.display.draw_hline(x, y, 8, true);
+        }
+        self.display.draw_vline(0, 0, 8, true);
+        self.display.draw_vline(DISPLAY_WIDTH - 1, 0, 8, true);
+        self.display.draw_vline(0, 56, 8, true);
+        self.display.draw_vline(DISPLAY_WIDTH - 1, 56, 8, true);
 
         self.display.flush()
     }
@@ -701,6 +805,21 @@ fn format_i16(val: i16) -> String<6> {
 }
 
 
+/// kHz -> "906.875MHz".
+fn format_freq_khz(khz: u32) -> String<12> {
+    let mut s = String::new();
+    let mhz = format_u32(khz / 1000);
+    let _ = s.push_str(&mhz);
+    let _ = s.push('.');
+    let frac = khz % 1000;
+    let _ = s.push((b'0' + (frac / 100) as u8) as char);
+    let _ = s.push((b'0' + (frac / 10 % 10) as u8) as char);
+    let _ = s.push((b'0' + (frac % 10) as u8) as char);
+    let _ = s.push_str("MHz");
+    s
+}
+
+
 fn chip_mode_str(mode: u8) -> &'static str {
     match mode {
         2 => "STBY_RC",
@@ -786,6 +905,50 @@ static MOON_PHASES: [[u8; 72]; 8] = [
         0x00,0x00,0x00,0x00,0x00,0x07,0x0F,0x1F,0x3F,0x3F,0x7F,0x7F,
         0x60,0x60,0x30,0x38,0x1C,0x0F,0x07,0x00,0x00,0x00,0x00,0x00,
     ],
+];
+
+
+// 24x24 protocol icons, same layout as MOON_PHASES (bitmap[page*24 + col],
+// LSB = top row of page). Generated from ASCII art (tools kept in scratchpad).
+
+// M-shaped polyline of linked nodes.
+static ICON_MESHTASTIC: [u8; 72] = [
+    0x00,0x30,0x78,0x78,0xB0,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x30,0xF8,0x78,0x30,0x00,
+    0x00,0x00,0x00,0x00,0x01,0x07,0x1C,0x70,0xC0,0x00,0x30,0x78,
+    0xF8,0x78,0x30,0x00,0xC0,0x70,0x1C,0x07,0x01,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x07,0x1C,0x38,
+    0x3F,0x38,0x1C,0x07,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
+];
+
+// Hexagon shell with a filled core node.
+static ICON_MESHCORE: [u8; 72] = [
+    0x00,0x00,0x00,0x00,0x00,0x80,0xC0,0x60,0x30,0x18,0x0C,0x0C,
+    0x0C,0x0C,0x18,0x30,0x60,0xC0,0x80,0x00,0x00,0x00,0x00,0x00,
+    0x00,0x00,0x00,0xFE,0x03,0x01,0x00,0x00,0x00,0x30,0x78,0x78,
+    0x78,0x78,0x30,0x00,0x00,0x00,0x01,0x03,0xFE,0x00,0x00,0x00,
+    0x00,0x00,0x00,0x01,0x03,0x06,0x0C,0x18,0x30,0x60,0xC0,0xC0,
+    0xC0,0xC0,0x60,0x30,0x18,0x0C,0x06,0x03,0x01,0x00,0x00,0x00,
+];
+
+// Reticle: circle + crosshairs + centre block (Reticulum).
+static ICON_RNODE: [u8; 72] = [
+    0x00,0x00,0x00,0xC0,0x20,0x10,0x08,0x0C,0x04,0x04,0x04,0x7F,
+    0x7F,0x04,0x04,0x04,0x08,0x08,0x10,0x20,0xC0,0x00,0x00,0x00,
+    0x18,0x3C,0xFF,0x24,0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x18,
+    0x18,0x18,0x18,0x00,0x00,0x00,0x00,0x00,0x24,0xFF,0x3C,0x18,
+    0x00,0x00,0x00,0x03,0x04,0x08,0x10,0x30,0x20,0x20,0x20,0xFE,
+    0xFE,0x20,0x20,0x20,0x10,0x10,0x08,0x04,0x03,0x00,0x00,0x00,
+];
+
+// Terminal box with a ">_" prompt.
+static ICON_TERMINAL: [u8; 72] = [
+    0x00,0xFC,0x04,0x04,0x24,0x64,0xC4,0x84,0x04,0x04,0x04,0x04,
+    0x04,0x04,0x04,0x04,0x04,0x04,0x04,0x04,0x04,0x04,0xFC,0x00,
+    0x00,0xFF,0x00,0x00,0x00,0x00,0x80,0xC1,0x63,0x36,0x1C,0x08,
+    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xFF,0x00,
+    0x00,0x3F,0x20,0x20,0x22,0x23,0x21,0x20,0x20,0x20,0x20,0x24,
+    0x24,0x24,0x24,0x24,0x24,0x24,0x24,0x20,0x20,0x20,0x3F,0x00,
 ];
 
 
