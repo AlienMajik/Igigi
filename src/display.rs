@@ -540,7 +540,7 @@ pub struct StatusContent {
 
     pub last_irq: u16,
 
-    pub dio1_count: u32,
+    pub rx_errors: u32,
 
     pub chip_mode: u8,
 
@@ -647,9 +647,9 @@ where
         self.display.draw_text(48, 48, "E:");
         let err_str = format_hex16(status.device_errors);
         self.display.draw_text(60, 48, &err_str);
-        self.display.draw_text(96, 48, "D1:");
-        let d1_str = format_u32(status.dio1_count);
-        self.display.draw_text(114, 48, &d1_str);
+        self.display.draw_text(96, 48, "RE:");
+        let re_str = format_u32(status.rx_errors);
+        self.display.draw_text(114, 48, &re_str);
 
 
         self.display.draw_text(0, 56, "IRQ:");

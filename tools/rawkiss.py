@@ -143,11 +143,16 @@ def main():
             elif cmd == CMD_STAT_SNR and len(data) == 1:
                 snr = data[0] if data[0] < 128 else data[0] - 256
                 print("  snr=%.1f dB" % (snr * 0.25))
+            elif cmd in (CMD_STAT_RX, CMD_STAT_TX) and len(data) == 4:
+                # Stock RNode reply: one 4-byte big-endian counter.
+                # (v1.2.5 firmware sent 17/8-byte debug payloads instead;
+                # those fall through to the hex dump below.)
+                which = "rx" if cmd == CMD_STAT_RX else "tx"
+                print("  stat_%s=%d" % (which, int.from_bytes(data, "big")))
             else:
                 print("cmd=0x%02X len=%d %s" % (cmd, len(data), data[:24].hex()))
 
-        # Poll STAT_RX every 5s: firmware returns [rnode_rx, radio_rx,
-        # radio_crc_err, dio1_irqs] (4 bytes each) as a diagnostic.
+        # Poll STAT_RX every 5s as a keepalive/progress counter.
         end = time.time() + duration
         while time.time() < end:
             ser.write(frame(CMD_STAT_RX))

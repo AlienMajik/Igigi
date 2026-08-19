@@ -25,7 +25,7 @@ use esp_idf_hal::adc::oneshot::config::AdcChannelConfig;
 use esp_idf_hal::adc::oneshot::{AdcDriver, AdcChannelDriver};
 
 use display::StatusDisplay;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crypto::sha256::Sha256;
 use heapless::Vec;
@@ -61,7 +61,7 @@ pub enum DecryptResult {
     },
 }
 
-const FIRMWARE_VERSION: &str = "LunarCore v1.2.5";
+const FIRMWARE_VERSION: &str = "LunarCore v1.2.6";
 const BAUD_RATE: u32 = 115200;
 const RX_BUFFER_SIZE: usize = 512;
 const DEFAULT_FREQUENCY: u32 = 915_000_000;
@@ -92,14 +92,8 @@ const PIN_I2C_SDA: i32 = 17;
 const PIN_I2C_SCL: i32 = 18;
 const PIN_OLED_RST: i32 = 21;
 
-static DIO1_TRIGGERED: AtomicBool = AtomicBool::new(false);
-static DIO1_COUNT: AtomicU32 = AtomicU32::new(0);
-static DIO1_IRQ_SEEN: AtomicU16 = AtomicU16::new(0);
-static PACKET_PENDING: AtomicBool = AtomicBool::new(false);
-static TX_COMPLETE: AtomicBool = AtomicBool::new(false);
 static SYSTEM_TICKS: AtomicU32 = AtomicU32::new(0);
 static LAST_ACTIVITY: AtomicU32 = AtomicU32::new(0);
-static ERROR_COUNT: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone)]
 struct NodeIdentity {
@@ -541,6 +535,10 @@ struct LunarCore<SPI, NSS, RESET, BUSY, DIO1, CTX = sx1262::NoFemCtx> {
     our_address: UniversalAddress,
     mesh_from_ble: bool,
     meshcore_companion: MeshCoreCompanion,
+    /// A received packet waiting for its relay jitter to elapse; transmitted
+    /// by service_pending_relay() so the wait never blocks the main loop.
+    pending_relay: Option<Vec<u8, 256>>,
+    pending_relay_due: u32,
 }
 
 impl<SPI, NSS, RESET, BUSY, DIO1, CTX, E> LunarCore<SPI, NSS, RESET, BUSY, DIO1, CTX>
@@ -591,6 +589,8 @@ where
             our_address,
             mesh_from_ble: false,
             meshcore_companion: MeshCoreCompanion::new(identity_public_key),
+            pending_relay: None,
+            pending_relay_due: 0,
         }
     }
 
@@ -628,13 +628,24 @@ where
         self.rnode.reset_parser();
         self.at_buffer.clear();
         self.dedup.clear();
+        self.pending_relay = None;
         self.meshcore_companion.active = false;
         self.stats.protocol_switches += 1;
         log::info!("Protocol reset: {} -> Detecting", prev.name());
     }
 
+    /// Queue a received packet for re-transmission after a short jitter.
+    /// The actual TX happens in service_pending_relay() from the main loop,
+    /// so the jitter never blocks serial/BLE/radio servicing (a 20-100 ms
+    /// busy-wait here used to eat host KISS frames on a busy channel).
     fn maybe_relay_packet(&mut self, data: &[u8], now: u32) -> bool {
         if !self.repeater_active() {
+            return false;
+        }
+        // Reticulum has its own transport layer with link metrics and its own
+        // retransmission logic -- blindly re-airing RNode frames makes real
+        // RNodes hear duplicates of everything. Never relay on that channel.
+        if self.router.lora_protocol() == Protocol::RNode {
             return false;
         }
         if data.len() >= 4 && &data[..4] == b"TEST" {
@@ -643,77 +654,39 @@ where
         if data.len() < 4 {
             return false;
         }
+        if self.pending_relay.is_some() {
+            return false;
+        }
         if !self.dedup.check_and_insert(data) {
             return false;
         }
-        let jitter = 20 + ((self.identity.node_id ^ now) % 81);
-        let mut waited = 0u32;
-        while waited < jitter {
-            FreeRtos::delay_ms(1);
-            waited += 1;
+        let mut buf = Vec::<u8, 256>::new();
+        if buf.extend_from_slice(data).is_err() {
+            return false;
         }
+        let jitter = 20 + ((self.identity.node_id ^ now) % 81);
+        self.pending_relay = Some(buf);
+        self.pending_relay_due = now.wrapping_add(jitter);
+        true
+    }
+
+    fn service_pending_relay(&mut self, now: u32) {
+        if self.pending_relay.is_none()
+            || (now.wrapping_sub(self.pending_relay_due) as i32) < 0
+        {
+            return;
+        }
+        let data = self.pending_relay.take().unwrap();
         self.rx_active = false;
-        if self.radio.transmit(data).is_ok() {
+        if self.radio.transmit(&data).is_ok() {
             self.relay_count += 1;
             self.stats.tx_packets += 1;
             self.rx_active = true;
+            self.led.flash(3);
             log::info!("Relayed packet ({} bytes), total relays: {}", data.len(), self.relay_count);
-            true
         } else {
             let _ = self.radio.start_rx(0);
             self.rx_active = true;
-            false
-        }
-    }
-
-    fn handle_dio1_interrupt(&mut self) {
-        DIO1_TRIGGERED.store(false, Ordering::Relaxed);
-        DIO1_COUNT.fetch_add(1, Ordering::Relaxed);
-        if let Ok(irq_status) = self.radio.get_irq_status() {
-            DIO1_IRQ_SEEN.store(irq_status, Ordering::Relaxed);
-            if irq_status & 0x01 != 0 {
-                TX_COMPLETE.store(true, Ordering::Release);
-                LAST_ACTIVITY.store(SYSTEM_TICKS.load(Ordering::Relaxed), Ordering::Relaxed);
-            }
-            if irq_status & 0x02 != 0 {
-                PACKET_PENDING.store(true, Ordering::Release);
-                LAST_ACTIVITY.store(SYSTEM_TICKS.load(Ordering::Relaxed), Ordering::Relaxed);
-            }
-            if irq_status & 0x04 != 0 {
-            }
-            if irq_status & 0x40 != 0 {
-                self.stats.rx_errors += 1;
-                ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
-            }
-            let _ = self.radio.clear_irq(irq_status);
-        }
-    }
-
-    fn process_radio_events(&mut self, uart: &SerialIo) {
-        if TX_COMPLETE.swap(false, Ordering::Acquire) {
-            if self.radio.start_rx(0).is_ok() {
-                self.rx_active = true;
-            }
-            self.led.flash(1);
-        }
-        if PACKET_PENDING.swap(false, Ordering::Acquire) {
-            match self.radio.read_packet() {
-                Ok((data, rssi, snr)) => {
-                    self.stats.rx_packets += 1;
-                    self.stats.last_rssi = rssi;
-                    self.route_rx_packet(&data, rssi, snr, uart);
-                    let now = millis();
-                    if self.maybe_relay_packet(&data, now) {
-                        self.led.flash(3);
-                    } else {
-                        self.led.flash(2);
-                    }
-                }
-                Err(_) => {
-                    self.stats.rx_errors += 1;
-                }
-            }
-            let _ = self.radio.start_rx(0);
         }
     }
 
@@ -1066,6 +1039,10 @@ where
         }
         self.router.set_lora_protocol(protocol);
 
+        // The radio may have just retuned; a relay queued for the old channel
+        // must not go out on the new one.
+        self.pending_relay = None;
+
         // configure() leaves the chip in standby. Without re-arming RX here the
         // radio goes deaf the moment an app selects a protocol -- which is what
         // made the node hear nothing over the air.
@@ -1274,13 +1251,6 @@ where
     }
 
     fn handle_rnode_frame(&mut self, frame: &KissFrame, uart: &SerialIo) {
-        let chip_mode = self.radio.get_status().map(|(m, _)| m).unwrap_or(0xFF);
-        self.rnode.set_debug_counters(
-            self.stats.rx_packets,
-            self.stats.rx_errors,
-            DIO1_COUNT.load(Ordering::Relaxed),
-            chip_mode,
-        );
         if let Some(response) = self.rnode.process_frame(frame) {
             let encoded = response.encode();
             let _ = uart.write(&encoded);
@@ -1321,32 +1291,6 @@ where
         if self.rnode.is_online() && !self.rx_active {
             if self.radio.start_rx(0).is_ok() {
                 self.rx_active = true;
-            }
-        }
-    }
-
-    fn check_rx(&mut self, uart: &SerialIo) {
-        if !self.rx_active {
-            return;
-        }
-        match self.radio.check_rx() {
-            Ok(Some((data, rssi, snr))) => {
-                self.stats.rx_packets += 1;
-                self.route_rx_packet(&data, rssi, snr, uart);
-                let _ = self.radio.start_rx(0);
-            }
-            Ok(None) => {
-            }
-            Err(RadioError::RxTimeout) => {
-                let _ = self.radio.start_rx(0);
-            }
-            Err(RadioError::CrcError) => {
-                self.stats.rx_errors += 1;
-                let _ = self.radio.start_rx(0);
-            }
-            Err(_) => {
-                self.stats.rx_errors += 1;
-                let _ = self.radio.start_rx(0);
             }
         }
     }
@@ -1543,11 +1487,6 @@ where
     fn relay_count(&self) -> usize {
         self.route_builder.relay_count()
     }
-}
-
-fn dio1_isr() {
-    DIO1_COUNT.fetch_add(1, Ordering::Relaxed);
-    DIO1_TRIGGERED.store(true, Ordering::Release);
 }
 
 fn timer_tick_isr() {
@@ -1788,9 +1727,12 @@ fn run_lunarcore() -> ! {
     let nss = PinDriver::output(peripherals.pins.gpio8).unwrap();
     let reset = PinDriver::output(peripherals.pins.gpio12).unwrap();
     let busy = PinDriver::input(peripherals.pins.gpio13).unwrap();
+    // DIO1 is polled by the main loop (get_irq_status every iteration).
+    // There used to be a GPIO interrupt on it too, but esp-idf interrupts
+    // are one-shot and it was never re-enabled -- the poll path is the one
+    // that always did the real work, so the ISR is gone.
     let mut dio1 = PinDriver::input(peripherals.pins.gpio14).unwrap();
     dio1.set_pull(Pull::Down).unwrap();
-    dio1.set_interrupt_type(esp_idf_hal::gpio::InterruptType::PosEdge).unwrap();
     log::info!("[INIT] SPI OK");
 
     // Heltec V4 RF front end (GC1109 on V4.2 / KCT8103L on V4.3):
@@ -1810,11 +1752,6 @@ fn run_lunarcore() -> ! {
     core::mem::forget(vfem);
     core::mem::forget(fem_pa);
     log::info!("[INIT] Heltec V4 FEM/PA enabled (V4.2 GC1109 / V4.3 KCT8103L)");
-
-    unsafe {
-        dio1.subscribe(dio1_isr).unwrap();
-    }
-    dio1.enable_interrupt().unwrap();
 
     let mut radio = Sx1262::new(spi, nss, reset, busy, dio1).with_fem_ctx(fem_ctx);
     match radio.init() {
@@ -1884,7 +1821,7 @@ fn run_lunarcore() -> ! {
         serialio::maybe_unmute(now);
 
         feed_watchdog();
-        lunarcore.process_radio_events(&serial);
+        lunarcore.service_pending_relay(now);
 
         // Header UART (GPIO43/44)
         let mut byte = [0u8; 1];
@@ -1981,11 +1918,11 @@ fn run_lunarcore() -> ! {
                                 data.len(), rssi, snr
                             );
                             lunarcore.route_rx_packet(&data, rssi, snr, &serial);
-                            if lunarcore.maybe_relay_packet(&data, now) {
-                                lunarcore.led.flash(3);
-                            } else {
-                                lunarcore.led.flash(2);
-                            }
+                            // Relay (if eligible) is queued here and sent by
+                            // service_pending_relay() after the jitter; the
+                            // triple LED flash happens when it actually airs.
+                            let _ = lunarcore.maybe_relay_packet(&data, now);
+                            lunarcore.led.flash(2);
                         }
                         Err(_) => {
                             lunarcore.stats.rx_errors += 1;
@@ -2085,7 +2022,7 @@ fn run_lunarcore() -> ! {
                         || lunarcore.ble.has_meshtastic_client(),
                     irq_status: current_irq,
                     last_irq: last_nonzero_irq,
-                    dio1_count: DIO1_COUNT.load(Ordering::Relaxed),
+                    rx_errors: lunarcore.stats.rx_errors,
                     chip_mode,
                     device_errors,
                     repeater_active: lunarcore.repeater_active(),

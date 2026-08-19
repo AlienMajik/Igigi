@@ -26,6 +26,9 @@ pub const OTA_FLAG_SPLIT: u8 = 0x01;
 /// Max payload bytes per LoRa fragment (255 minus the 1-byte OTA header).
 pub const OTA_MTU: usize = 254;
 
+/// RNS decodes CMD_STAT_RSSI as `byte - RSSI_OFFSET`.
+pub const RSSI_OFFSET: i32 = 157;
+
 /// Enough for MAX_DATA_SIZE (512) plus slack.
 pub const OTA_MAX_FRAGMENTS: usize = 4;
 
@@ -694,15 +697,6 @@ pub struct RNodeHandler {
 
     airtime_limit_long: u32,
 
-    /// Board-level counters for the STAT_RX diagnostic (see process_frame).
-    debug_radio_rx: u32,
-
-    debug_radio_crc: u32,
-
-    debug_dio1: u32,
-
-    debug_chip_mode: u8,
-
     /// Split-packet reassembly: sequence of the packet in progress + buffer.
     rx_split_seq: Option<u8>,
 
@@ -732,10 +726,6 @@ impl RNodeHandler {
             airtime_limit_long: 0,
             led_intensity: 64,
             airtime_limit: 0,
-            debug_radio_rx: 0,
-            debug_radio_crc: 0,
-            debug_dio1: 0,
-            debug_chip_mode: 0,
             rx_split_seq: None,
             rx_split_buf: Vec::new(),
             config_dirty: false,
@@ -970,34 +960,27 @@ impl RNodeHandler {
             }
 
 
+            // Stock RNode replies with plain 4-byte big-endian counters; the
+            // extended debug payloads used during the v1.2.5 RX bring-up are
+            // gone (a strict host could choke on the oversized frames).
             Some(RNodeCommand::StatRx) => {
-                // Diagnostic extension: [rnode_rx(4), radio_rx(4), radio_crc_err(4),
-                // dio1_irqs(4)] -- board-level counters injected by the main loop
-                // via set_debug_counters(), for probing the RX chain end to end.
-                let mut out = [0u8; 17];
-                out[..4].copy_from_slice(&self.stats.rx_count.to_be_bytes());
-                out[4..8].copy_from_slice(&self.debug_radio_rx.to_be_bytes());
-                out[8..12].copy_from_slice(&self.debug_radio_crc.to_be_bytes());
-                out[12..16].copy_from_slice(&self.debug_dio1.to_be_bytes());
-                out[16] = self.debug_chip_mode;
-                KissFrame::command_frame(RNodeCommand::StatRx, &out)
+                KissFrame::command_frame(RNodeCommand::StatRx, &self.stats.rx_count.to_be_bytes())
             }
 
             Some(RNodeCommand::StatTx) => {
-                // [count_be32, total_bytes_be32]: byte total is diagnostic --
-                // it exposes payload truncation between KISS parse and radio.
-                let mut out = [0u8; 8];
-                out[..4].copy_from_slice(&self.stats.tx_count.to_be_bytes());
-                out[4..].copy_from_slice(&(self.stats.tx_bytes as u32).to_be_bytes());
-                KissFrame::command_frame(RNodeCommand::StatTx, &out)
+                KissFrame::command_frame(RNodeCommand::StatTx, &self.stats.tx_count.to_be_bytes())
             }
 
+            // Same single-byte encodings the RX path pushes unsolicited
+            // (rssi_frame / snr_frame) -- what RNS's readLoop parses.
             Some(RNodeCommand::StatRssi) => {
-                KissFrame::command_frame(RNodeCommand::StatRssi, &self.stats.last_rssi.to_be_bytes())
+                let encoded = (self.stats.last_rssi as i32 + RSSI_OFFSET).clamp(0, 255) as u8;
+                KissFrame::command_frame(RNodeCommand::StatRssi, &[encoded])
             }
 
             Some(RNodeCommand::StatSnr) => {
-                KissFrame::command_frame(RNodeCommand::StatSnr, &[self.stats.last_snr as u8])
+                let quarter_db = (self.stats.last_snr as i32 * 4).clamp(-128, 127) as i8;
+                KissFrame::command_frame(RNodeCommand::StatSnr, &[quarter_db as u8])
             }
 
             // RNode reports battery as [state, percent].
@@ -1200,7 +1183,7 @@ impl RNodeHandler {
 
     /// CMD_STAT_RSSI: one byte, RSSI + 157 (RNS subtracts RSSI_OFFSET = 157).
     pub fn rssi_frame(&self) -> Option<KissFrame> {
-        let encoded = (self.stats.last_rssi as i32 + 157).clamp(0, 255) as u8;
+        let encoded = (self.stats.last_rssi as i32 + RSSI_OFFSET).clamp(0, 255) as u8;
         KissFrame::command_frame(RNodeCommand::StatRssi, &[encoded])
     }
 
@@ -1279,12 +1262,6 @@ impl RNodeHandler {
     }
 
 
-    pub fn set_debug_counters(&mut self, radio_rx: u32, radio_crc: u32, dio1: u32, chip_mode: u8) {
-        self.debug_radio_rx = radio_rx;
-        self.debug_radio_crc = radio_crc;
-        self.debug_dio1 = dio1;
-        self.debug_chip_mode = chip_mode;
-    }
 
 
     /// True once, after any host command changed the radio config or state.

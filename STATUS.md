@@ -1,6 +1,50 @@
 # LunarCore — Working State & TODO
 
-Snapshot: 2026-07-31. Firmware **v1.2.5**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
+Snapshot: 2026-08-19. Firmware **v1.2.6**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
+
+## v1.2.6 (2026-08-19): repeater/relay fixes, dead radio-event code removed
+
+Cleanup pass over the loose ends the v1.2.5 two-node test exposed. Flashed and
+verified on hardware: boots, all 5 AT commands answer, RNode detect sequence
+replies correctly, and the board received + relayed real LongFast traffic
+through the new relay path within seconds of boot (`TX: 2 RX: 2`, RSSI −87).
+
+1. **The repeater no longer relays RNode/Reticulum packets.** Reticulum has its
+   own transport layer; blindly re-airing its frames made the real RNode hear
+   duplicates of everything (seen in the v1.2.5 announce test — the relay
+   became active when the 30 s serial-idle reset cleared `serial_protocol`
+   while the radio stayed tuned to the RNode channel). `maybe_relay_packet()`
+   now refuses when the LoRa protocol is RNode.
+2. **Relay jitter no longer blocks the main loop.** The 20–100 ms pre-TX
+   jitter was a `delay_ms(1)` busy-wait inside the RX path — nothing serviced
+   serial/BLE/radio while it spun, the same frame-eating pattern v1.2.5 fixed
+   elsewhere. The relay is now queued (`pending_relay` + due time, signed
+   wraparound compare) and transmitted from the main loop by
+   `service_pending_relay()`. Queued relays are dropped on protocol reset and
+   radio retune (they'd air on the wrong channel).
+3. **The dead DIO1-interrupt machinery is gone.** The GPIO ISR was one-shot
+   (never re-enabled) *and* its consumer (`handle_dio1_interrupt`) was never
+   called, so `process_radio_events`/`LunarCore::check_rx`/`Sx1262::check_rx`
+   were all unreachable — the 1 ms `get_irq_status()` poll in the main loop
+   has always been the only live RX path. All of it is deleted
+   (`dio1_isr`, four statics, three functions); DIO1 is now a plain polled
+   input. One code path, no ghost ISR to mislead the next debugging session.
+4. **STAT_RX / STAT_TX / STAT_RSSI replies are stock-sized.** The 17/8-byte
+   debug payloads from the RX bring-up are gone: STAT_RX and STAT_TX return
+   one 4-byte big-endian counter, and a STAT_RSSI/STAT_SNR *query* now gets
+   the same 1-byte encodings the RX path pushes (rssi+157 / quarter-dB) —
+   previously a query got a 2-byte raw i16, which is not what RNS parses.
+   `tools/rawkiss.py` updated to decode the stock replies.
+5. The OLED debug line's `D1:` (DIO1 IRQ count — meaningless with the ISR
+   gone) is now `RE:` — cumulative RX/CRC errors, which is the number that
+   actually matters for the open RF investigation.
+
+**Bogus RSSI ≈ 0 on RNode RX: no code bug found.** `read_packet()`'s
+GetPacketStatus parsing matches the SX1262 datasheet (RssiPkt at byte 2,
+`-RssiPkt/2`), and the same read produces sane values for Meshtastic traffic
+(−70…−87 dBm verified again after this flash). RssiPkt → 0 with sane SNR is
+what LNA saturation looks like with boards inches apart — retest at a few
+meters before touching the driver.
 
 ## v1.2.5 (2026-07-31): Reticulum RX PROVEN over the air (two-node test)
 
@@ -57,17 +101,14 @@ test, `tools/rnsconfig-realrnode/` for the second board.
   Successful receptions report RSSI ≈ 0 dBm (bogus) with sane SNR. Boards were
   ~inches apart — retest with a few meters of separation and check antenna
   seating before suspecting the FEM RX path. RNS configs in `tools/` pinned to
-  906.875/SF11 for now.
-- The DIO1 ISR fires only once per boot (esp-idf one-shot interrupt is never
-  re-enabled), so `process_radio_events`' PACKET_PENDING/TX_COMPLETE path is
-  dead after the first event; the 1 ms main-loop IRQ poll is what actually
-  services the radio. Works, but the ISR should re-enable or be removed.
-- The repeater relayed received RNode packets back on air during the announce
-  test (the real RNode's RX counter showed our relayed copies). Reticulum has
-  its own transport layer — the repeater should probably not relay when the
-  LoRa protocol is RNode.
-- `STAT_RX`/`STAT_TX` replies currently carry extended diagnostic payloads
-  (16–17 bytes instead of 4); revert to stock RNode sizes if a host chokes.
+  906.875/SF11 for now. (v1.2.6 audited the RSSI read path — it matches the
+  datasheet; ≈0 dBm at point-blank is consistent with LNA saturation.)
+- ~~One-shot DIO1 ISR~~ — **removed in v1.2.6** (whole event path was dead code;
+  the main-loop poll was always the real RX path).
+- ~~Repeater relays RNode packets~~ — **fixed in v1.2.6** (relay refuses when
+  the LoRa protocol is RNode).
+- ~~Oversized STAT_RX/STAT_TX diagnostic payloads~~ — **stock sizes since
+  v1.2.6**.
 
 ## v1.2.4 (2026-07-31): per-protocol display theming
 

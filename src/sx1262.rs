@@ -689,63 +689,6 @@ where
         Ok((data, rssi, snr))
     }
 
-
-    pub fn check_rx(&mut self) -> Result<Option<(heapless::Vec<u8, 256>, i16, i8)>, RadioError> {
-
-        if !self.dio1.is_high().unwrap_or(false) {
-            return Ok(None);
-        }
-
-        let irq = self.get_irq_status()?;
-
-        if irq & irq::CRC_ERR != 0 {
-            self.write_command(&[opcode::CLEAR_IRQ_STATUS, 0x03, 0xFF])?;
-            return Err(RadioError::CrcError);
-        }
-
-        if irq & irq::TIMEOUT != 0 {
-            self.write_command(&[opcode::CLEAR_IRQ_STATUS, 0x03, 0xFF])?;
-            return Err(RadioError::RxTimeout);
-        }
-
-        if irq & irq::RX_DONE != 0 {
-
-            let mut buf_status = [0u8; 4];
-            self.transfer(&[opcode::GET_RX_BUFFER_STATUS, 0, 0, 0], &mut buf_status)?;
-            let payload_len = buf_status[2];
-            let start_offset = buf_status[3];
-
-
-            let mut pkt_status = [0u8; 5];
-            self.transfer(&[opcode::GET_PACKET_STATUS, 0, 0, 0, 0], &mut pkt_status)?;
-            let rssi = -(pkt_status[2] as i16 / 2);
-            let snr = pkt_status[3] as i8 / 4;
-
-
-            let mut data = heapless::Vec::<u8, 256>::new();
-            let mut read_cmd = [0u8; 258];
-            read_cmd[0] = opcode::READ_BUFFER;
-            read_cmd[1] = start_offset;
-            read_cmd[2] = 0;
-
-            let len = payload_len as usize + 3;
-            let mut rx_buf = [0u8; 258];
-            self.transfer(&read_cmd[..len], &mut rx_buf[..len])?;
-
-            for i in 0..payload_len as usize {
-                let _ = data.push(rx_buf[3 + i]);
-            }
-
-
-            self.write_command(&[opcode::CLEAR_IRQ_STATUS, 0x03, 0xFF])?;
-
-            return Ok(Some((data, rssi, snr)));
-        }
-
-        Ok(None)
-    }
-
-
     pub fn cad(&mut self) -> Result<bool, RadioError> {
         self.set_standby()?;
 
