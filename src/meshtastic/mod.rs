@@ -412,6 +412,15 @@ impl MeshtasticHandler {
         self.last_packet_id
     }
 
+    /// Start the packet-id sequence at a random point, like stock firmware.
+    /// Sequential-from-1 ids repeat on every boot, and neighbours that saw an
+    /// id before (even in a packet they failed to decode) silently drop the
+    /// "duplicate" -- LunarCore's first transmissions after each reboot were
+    /// discarded by real nodes exactly this way.
+    pub fn seed_packet_id(&mut self, seed: u32) {
+        self.last_packet_id = if seed == 0 { 1 } else { seed };
+    }
+
 
     pub fn process_lora_packet(&mut self, data: &[u8], rssi: i32, snr: f32) -> Option<MeshPacket> {
         if data.len() <= LORA_HEADER_SIZE {
@@ -475,12 +484,12 @@ impl MeshtasticHandler {
         let packet_id = self.next_packet_id();
 
 
+        // Addressing lives in the LoRa header; stock firmware sends the inner
+        // Data with dest/source zeroed, so leave them out here too.
         let data = DataPayload {
             port,
             payload: Vec::from_slice(payload).ok()?,
             want_response: want_ack,
-            source: self.node_id,
-            dest: to,
             ..Default::default()
         };
 

@@ -24,3 +24,4 @@ Thumbs.db
 /tools/rnsconfig/storage/
 /tools/rnsconfig/interfaces/
 tools/__pycache__/
+tools/mtenv/

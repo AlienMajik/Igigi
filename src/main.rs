@@ -61,7 +61,7 @@ pub enum DecryptResult {
     },
 }
 
-const FIRMWARE_VERSION: &str = "LunarCore v1.2.6";
+const FIRMWARE_VERSION: &str = "LunarCore v1.2.7";
 const BAUD_RATE: u32 = 115200;
 const RX_BUFFER_SIZE: usize = 512;
 const DEFAULT_FREQUENCY: u32 = 915_000_000;
@@ -1760,6 +1760,14 @@ fn run_lunarcore() -> ! {
     }
 
     let mut lunarcore = LunarCore::new(radio, identity);
+    {
+        // Random starting point for Meshtastic packet ids (stock behaviour);
+        // sequential-from-1 repeats after every reboot and neighbours drop
+        // the reused ids as duplicates.
+        let mut seed = [0u8; 4];
+        rng::fill_random(&mut seed);
+        lunarcore.meshtastic.seed_packet_id(u32::from_le_bytes(seed));
+    }
     lunarcore.repeater_enabled = load_repeater_setting();
     log::info!("[INIT] LunarCore OK (repeater: {})", if lunarcore.repeater_enabled { "ON" } else { "OFF" });
 

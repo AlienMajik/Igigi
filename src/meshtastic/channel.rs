@@ -642,11 +642,16 @@ mod tests {
 
     #[test]
     fn test_channel_hash() {
+        // hash = xor(name or "LongFast") ^ xor(psk), like real firmware.
+        // xor("LongFast") = 0x0A; xor(01,02,03,04) = 0x04.
         let mut ch = Channel::new(0);
         ch.set_key(&[0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(ch.hash(), 0x0A ^ 0x04);
 
-
-        assert_eq!(ch.hash(), 0x04);
+        // The default channel (LongFast + default PSK) must hash to 0x08 --
+        // the value real Meshtastic nodes put on the air (verified OTA).
+        let default_ch = Channel::default();
+        assert_eq!(default_ch.hash(), 0x08);
     }
 
     #[test]
@@ -664,10 +669,12 @@ mod tests {
 
     #[test]
     fn test_modem_preset_params() {
+        // Real LongFast is SF11 / 250 kHz / CR 4-5 (fixed in v1.2.2; the old
+        // expectation of 125 kHz here predated that and was simply wrong).
         let params = ModemPreset::LongFast.lora_params();
         assert_eq!(params.spreading_factor, 11);
-        assert_eq!(params.bandwidth, 125_000);
-        assert_eq!(params.coding_rate, 8);
+        assert_eq!(params.bandwidth, 250_000);
+        assert_eq!(params.coding_rate, 5);
     }
 
     #[test]

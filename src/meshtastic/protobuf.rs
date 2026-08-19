@@ -135,6 +135,27 @@ impl<const N: usize> ProtobufEncoder<N> {
         self.write_tag(field_number, WIRE_TYPE_VARINT) && self.buffer.push(1).is_ok()
     }
 
+    /// sfixed32 (Position.latitude_i / longitude_i). Meshtastic's schema uses
+    /// 32-bit fixed fields in several spots (Data.dest/source/request_id,
+    /// Position.time, ...) -- nanopb on real nodes REJECTS the whole message
+    /// if those arrive as varints, so the wire type here matters.
+    pub fn write_sfixed32_field(&mut self, field_number: u32, value: i32) -> bool {
+        if value == 0 {
+            return true;
+        }
+        self.write_tag(field_number, WIRE_TYPE_32BIT)
+            && self.buffer.extend_from_slice(&value.to_le_bytes()).is_ok()
+    }
+
+    /// Plain int32 varint (two's-complement, sign-extended to 64 bits) --
+    /// NOT zigzag; proto3 `int32` fields like Position.altitude use this.
+    pub fn write_int32_field(&mut self, field_number: u32, value: i32) -> bool {
+        if value == 0 {
+            return true;
+        }
+        self.write_tag(field_number, WIRE_TYPE_VARINT) && self.write_varint(value as i64 as u64)
+    }
+
 
     pub fn write_bytes_field(&mut self, field_number: u32, data: &[u8]) -> bool {
         if data.is_empty() {
@@ -497,11 +518,12 @@ pub fn encode_data(data: &DataPayload) -> Option<Vec<u8, MAX_LORA_PAYLOAD>> {
     encoder.write_varint_field(data_fields::PORTNUM, data.port as u64);
     encoder.write_bytes_field(data_fields::PAYLOAD, &data.payload);
     encoder.write_bool_field(data_fields::WANT_RESPONSE, data.want_response);
-    encoder.write_varint_field(data_fields::DEST, data.dest as u64);
-    encoder.write_varint_field(data_fields::SOURCE, data.source as u64);
-    encoder.write_varint_field(data_fields::REQUEST_ID, data.request_id as u64);
-    encoder.write_varint_field(data_fields::REPLY_ID, data.reply_id as u64);
-    encoder.write_varint_field(data_fields::EMOJI, data.emoji as u64);
+    // dest/source/request_id/reply_id/emoji are fixed32 in mesh.proto.
+    encoder.write_fixed32_field(data_fields::DEST, data.dest);
+    encoder.write_fixed32_field(data_fields::SOURCE, data.source);
+    encoder.write_fixed32_field(data_fields::REQUEST_ID, data.request_id);
+    encoder.write_fixed32_field(data_fields::REPLY_ID, data.reply_id);
+    encoder.write_fixed32_field(data_fields::EMOJI, data.emoji);
 
     Some(encoder.finish())
 }
@@ -511,13 +533,15 @@ pub fn encode_position(pos: &Position) -> Option<Vec<u8, MAX_LORA_PAYLOAD>> {
     let mut encoder = ProtobufEncoder::<MAX_LORA_PAYLOAD>::new();
 
 
-    encoder.write_sint32_field(position_fields::LATITUDE_I, pos.latitude_i);
-    encoder.write_sint32_field(position_fields::LONGITUDE_I, pos.longitude_i);
-    encoder.write_sint32_field(position_fields::ALTITUDE, pos.altitude);
-    encoder.write_varint_field(position_fields::TIME, pos.time as u64);
+    // latitude_i/longitude_i are sfixed32 and time/timestamp are fixed32 in
+    // mesh.proto; altitude is plain int32 (not zigzag).
+    encoder.write_sfixed32_field(position_fields::LATITUDE_I, pos.latitude_i);
+    encoder.write_sfixed32_field(position_fields::LONGITUDE_I, pos.longitude_i);
+    encoder.write_int32_field(position_fields::ALTITUDE, pos.altitude);
+    encoder.write_fixed32_field(position_fields::TIME, pos.time);
     encoder.write_varint_field(position_fields::LOCATION_SOURCE, pos.location_source as u64);
     encoder.write_varint_field(position_fields::ALTITUDE_SOURCE, pos.altitude_source as u64);
-    encoder.write_varint_field(position_fields::TIMESTAMP, pos.timestamp as u64);
+    encoder.write_fixed32_field(position_fields::TIMESTAMP, pos.timestamp);
     encoder.write_varint_field(position_fields::PDOP, pos.pdop as u64);
     encoder.write_varint_field(position_fields::HDOP, pos.hdop as u64);
     encoder.write_varint_field(position_fields::SATS_IN_VIEW, pos.sats_in_view as u64);
@@ -569,17 +593,34 @@ pub fn decode_data(data: &[u8]) -> Option<DataPayload> {
             data_fields::WANT_RESPONSE if wire_type == WIRE_TYPE_VARINT => {
                 result.want_response = decoder.read_varint()? != 0;
             }
+            // fixed32 on the wire (what real nodes send); the varint arms
+            // keep compatibility with frames our own older firmware built.
+            data_fields::DEST if wire_type == WIRE_TYPE_32BIT => {
+                result.dest = decoder.read_fixed32()?;
+            }
             data_fields::DEST if wire_type == WIRE_TYPE_VARINT => {
                 result.dest = decoder.read_varint()? as u32;
+            }
+            data_fields::SOURCE if wire_type == WIRE_TYPE_32BIT => {
+                result.source = decoder.read_fixed32()?;
             }
             data_fields::SOURCE if wire_type == WIRE_TYPE_VARINT => {
                 result.source = decoder.read_varint()? as u32;
             }
+            data_fields::REQUEST_ID if wire_type == WIRE_TYPE_32BIT => {
+                result.request_id = decoder.read_fixed32()?;
+            }
             data_fields::REQUEST_ID if wire_type == WIRE_TYPE_VARINT => {
                 result.request_id = decoder.read_varint()? as u32;
             }
+            data_fields::REPLY_ID if wire_type == WIRE_TYPE_32BIT => {
+                result.reply_id = decoder.read_fixed32()?;
+            }
             data_fields::REPLY_ID if wire_type == WIRE_TYPE_VARINT => {
                 result.reply_id = decoder.read_varint()? as u32;
+            }
+            data_fields::EMOJI if wire_type == WIRE_TYPE_32BIT => {
+                result.emoji = decoder.read_fixed32()?;
             }
             data_fields::EMOJI if wire_type == WIRE_TYPE_VARINT => {
                 result.emoji = decoder.read_varint()? as u32;
@@ -604,14 +645,26 @@ pub fn decode_position(data: &[u8]) -> Option<Position> {
         let (field_number, wire_type) = decoder.read_tag()?;
 
         match field_number {
+            // sfixed32 lat/long and fixed32 time on the wire from real nodes;
+            // varint arms kept for frames our own older firmware built.
+            position_fields::LATITUDE_I if wire_type == WIRE_TYPE_32BIT => {
+                result.latitude_i = decoder.read_fixed32()? as i32;
+            }
             position_fields::LATITUDE_I if wire_type == WIRE_TYPE_VARINT => {
                 result.latitude_i = decoder.read_sint32()?;
+            }
+            position_fields::LONGITUDE_I if wire_type == WIRE_TYPE_32BIT => {
+                result.longitude_i = decoder.read_fixed32()? as i32;
             }
             position_fields::LONGITUDE_I if wire_type == WIRE_TYPE_VARINT => {
                 result.longitude_i = decoder.read_sint32()?;
             }
             position_fields::ALTITUDE if wire_type == WIRE_TYPE_VARINT => {
-                result.altitude = decoder.read_sint32()?;
+                // proto3 int32: two's-complement varint, not zigzag.
+                result.altitude = decoder.read_varint()? as i64 as i32;
+            }
+            position_fields::TIME if wire_type == WIRE_TYPE_32BIT => {
+                result.time = decoder.read_fixed32()?;
             }
             position_fields::TIME if wire_type == WIRE_TYPE_VARINT => {
                 result.time = decoder.read_varint()? as u32;
@@ -631,6 +684,9 @@ pub fn decode_position(data: &[u8]) -> Option<Position> {
                     3 => LocationSource::ExternalGps,
                     _ => LocationSource::Unset,
                 };
+            }
+            position_fields::TIMESTAMP if wire_type == WIRE_TYPE_32BIT => {
+                result.timestamp = decoder.read_fixed32()?;
             }
             position_fields::TIMESTAMP if wire_type == WIRE_TYPE_VARINT => {
                 result.timestamp = decoder.read_varint()? as u32;

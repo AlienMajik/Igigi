@@ -1,6 +1,81 @@
 # LunarCore — Working State & TODO
 
-Snapshot: 2026-08-19. Firmware **v1.2.6**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
+Snapshot: 2026-08-19. Firmware **v1.2.7**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
+
+## v1.2.7 (2026-08-19): Meshtastic TX PROVEN end-to-end (two-node session)
+
+First two-node Meshtastic session: the second Heltec V4 was flashed with stock
+Meshtastic **2.7.26** (`RefNode`, region US, LongFast) and driven with the
+official `meshtastic` Python CLI/library. Results, all verified live:
+
+- **RX → app**: RefNode's broadcast text arrives over the air, decodes, and is
+  delivered through LunarCore's serial API to the official Meshtastic Python
+  client (stand-in for the phone app). Real neighbourhood nodes decode too.
+- **Node list populates** (the project's original complaint): the client's
+  node DB fills with RefNode and real neighbour nodes from packets LunarCore
+  forwards.
+- **TX end-to-end**: `Received text msg from=0xdb845651 ... msg=tx probe 1`
+  in stock firmware's log; RefNode delivers the text, adds LunarCore to its
+  node DB (`!db845651`), and relays the packet onward with HopLim-1.
+
+Two real TX-path bugs had to be fixed to get there — every LunarCore
+transmission was being **silently discarded by real nodes**:
+
+1. **Protobuf wire-type mismatch (the big one).** `Data.dest/source/
+   request_id/reply_id/emoji` are **fixed32** in mesh.proto; we encoded them
+   as varints. Desktop protobuf shelves a wrong-wire-type field as "unknown"
+   (which is why host-side checks passed), but **nanopb on real nodes rejects
+   the whole message** — stock log: `Invalid protobufs in received mesh
+   packet (bad psk?)`. Same class of bug in `Position`: `latitude_i/
+   longitude_i` are sfixed32, `time/timestamp` fixed32, `altitude` plain
+   int32 (was zigzag). Encoders fixed; decoders now accept the real fixed32
+   forms too (previously real ACK `request_id`s were silently skipped, so
+   ACK correlation never worked). The inner `Data` no longer carries
+   dest/source at all (stock sends them zeroed; addressing lives in the LoRa
+   header).
+2. **Packet ids restarted at 1 every boot.** Neighbours remember (from, id)
+   pairs — even from packets they *failed* to decode — so post-reboot
+   transmissions were dropped as duplicates (`Ignore dupe incoming msg`).
+   `seed_packet_id()` now starts the sequence at a random u32, like stock.
+
+**Regression guard:** `crypto-kat` now compiles the whole `src/meshtastic/`
+tree for the host (same `#[path]` trick). New `tests/meshtastic_wire.rs`
+walks encoder output and asserts every tag's wire type against mesh.proto —
+the nanopb-strictness check desktop protobuf can't give you. A host example
+(`cargo run --example mt_tx_packet`) emits a firmware-built OTA packet that
+was cross-validated against the official Meshtastic Python decoder.
+90 tests, 89 pass. Two stale channel tests (pre-v1.2.2 LongFast params, old
+hash formula) were corrected against on-air-verified values.
+
+**Found, not yet fixed:**
+
+- **`poly1305` fails its own RFC 8439 known-answer test** (first time it ever
+  ran — same "tests that could never execute" trap as the curve25519). The
+  AEAD roundtrip test passes, meaning it is only self-consistent. Affects
+  `session.rs`/`onion.rs` (LunarCore↔LunarCore crypto), not Meshtastic
+  interop. Needs the same treatment the crypto got in v1.2.1.
+- **PKC encrypted DMs remain unverified and currently impossible**: LunarCore
+  never broadcasts a NodeInfo with `User.public_key` (encode_user stops at
+  field 7), so real nodes have no key to encrypt to. Add public_key +
+  periodic NodeInfo broadcast, then retest DMs.
+- LunarCore shows as "Meshtastic 5651" on other nodes (no NodeInfo broadcast
+  with its name) — same fix as above.
+- Stock Meshtastic on a battery-less bench V4 **shuts itself down** after a
+  few minutes (floating ADC reads ~1 V → low-voltage counter hits 10/10 →
+  deep sleep, USB drops). Worked around on RefNode with
+  `power.adc_multiplier_override 20`; attach a battery for long sessions.
+- A serial protocol latch (e.g. a KISS probe) retunes the radio to that
+  protocol's channel and **nothing restores the boot-default LongFast when
+  the client goes away** — the 30 s idle reset clears `serial_protocol` but
+  leaves the radio and `lora_protocol` on, say, RNode 868.1 MHz defaults
+  until reboot or an app connects. Deliberate for quiet-but-attached RNS
+  sessions; surprising on a bench. Revisit (restore boot default only when
+  nothing was ever configured online?).
+
+Test rig: `tools/mtenv/` venv (`meshtastic` CLI + library, gitignored),
+scratchpad scripts `app_path_test.py` (config handshake + RX-to-app + node
+list + TX via the official library) and `tx_probe.py` (watch RefNode's debug
+serial while LunarCore transmits).
 
 ## v1.2.6 (2026-08-19): repeater/relay fixes, dead radio-event code removed
 
@@ -326,16 +401,18 @@ is why `validateRadioState()` passed once detection worked.
 
 ## Not yet verified / TODO
 
-- **Nodes appearing in the Meshtastic app node list** — packets now decode and are queued
-  to the app (`[MT] decoded -> app`), but this was confirmed with no phone attached
-  (`decoded, no app connected`). Connect the app and confirm the node list populates.
-- **Transmit to another node** (RX is confirmed; TX not yet confirmed end-to-end).
+- ~~Nodes appearing in the Meshtastic app node list~~ — **PROVEN 2026-08-19 (v1.2.7)**
+  via the official Python client (phone-app stand-in): node DB populates with the
+  second node and real neighbours. (Still worth one confirmation tap in the actual
+  phone app over BLE.)
+- ~~Transmit to another node~~ — **PROVEN 2026-08-19 (v1.2.7)**: stock 2.7.26 receives,
+  delivers, and relays LunarCore's text (after the wire-type + packet-id fixes).
 - **MeshCore messaging** to another MeshCore node — companion link works; on-air
   send/receive path not exercised. Note MeshCore (910.525 MHz) and Meshtastic
   (906.875 MHz) are different channels — the radio can only listen to one at a time, so a
   protocol has to be chosen; it can't bridge both simultaneously.
-- **Meshtastic PKC DMs** — the x25519 fix should make these work for the first time, but
-  confirming needs a second node.
+- **Meshtastic PKC DMs** — blocked on LunarCore broadcasting NodeInfo with
+  `User.public_key` (see v1.2.7 notes); the x25519 side is ready.
 - **Reticulum RX from another RNode** — TX on air is confirmed (`TX: 3` for 3 announces);
   receiving a Reticulum packet needs a second RNode-speaking radio to test. The RX path is
   now correct by construction (CMD_DATA + STAT_RSSI/STAT_SNR) but is unexercised.
