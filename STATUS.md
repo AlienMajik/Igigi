@@ -1,6 +1,97 @@
 # LunarCore — Working State & TODO
 
-Snapshot: 2026-08-19. Firmware **v1.2.7**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
+Snapshot: 2026-12-19. Firmware **v1.3.0**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
+
+## v1.3.0 (2026-12-19): real MeshCore, sticky modes, app-driven switching, new UI
+
+**Mode manager.** One radio personality at a time (`Mode` in `src/ui.rs`:
+Meshtastic / MeshCore / Reticulum), saved in NVS and restored at boot. The old
+"latch for 30 s, then forget" behaviour is gone: a session lasts until a
+different app says hello. `src/sniff.rs` watches the byte stream *between
+frames* of the current protocol for another app's opening signature, so a
+switch needs no timeout and no reset. The radio only retunes on a hello or a
+real send, never on a stray byte.
+
+**MeshCore is now a real node** (`src/meshcore/`, ported from upstream
+companion v1.19.0, protocol code 14): Ed25519 identity, signed adverts,
+contacts with auto-add, direct messages with ACK and path return, group
+channels (Public preloaded), flood/direct routing, client-repeat, offline
+message queue, and the full companion command set over USB (`<`/`>` framing)
+and BLE NUS. Prefs, channels, contacts and an imported identity persist in NVS.
+The previous `meshcore_companion.rs` only answered a handful of commands and
+never put a valid MeshCore packet on the air.
+
+**Meshtastic fixes.**
+- Packets from the app keep the app's packet id and Data fields. Before, the
+  firmware re-numbered them, so delivery acks could never match in the app.
+- Direct messages addressed to the node are acknowledged over the air.
+- Hearing a neighbour rebroadcast our packet is reported to the app as the
+  implicit ack.
+- Node info is broadcast 20-25 s after entering the mode, every 3 h, and on
+  request. Owner name from the app is applied (admin field 32 was being
+  mis-decoded as field 16) and saved.
+- Rebroadcast is now proper managed flooding: hop limit decremented, relay
+  byte set, (sender, id) de-duplicated, cancelled when someone else relays
+  first. It used to re-air every frame unchanged.
+
+**Radio.** TX power is now specified at the antenna; the SX1262 is driven
+11 dB lower to account for the V4 front-end amplifier (it was being overdriven
+at "22"). SF5-SF12 and all bandwidths accepted; per-band image calibration;
+packets are held back while a frame is being received.
+
+**UI.** `src/ui.rs`: five pages, mode menu on the PRG button, message pop-ups,
+screen sleep. Lowercase glyphs added to the font (they rendered blank).
+The real UI code is rendered on the host by `crypto-kat` (`ui_render` tests).
+
+**Also fixed.** Poly1305 clamp bug (RFC 8439 vector now passes); AT console
+usable between app sessions.
+
+### Verified (2026-12-19, board on USB)
+
+- `tools/apptest.sh`: 9/9. Meshtastic CLI 2.7.11, MeshCore Python library
+  2.3.25, Reticulum 1.6.2 each connect, configure and transmit, back to back,
+  and the radio follows each time. Mode survives reboot.
+- Host tests: 116 unit + 21 integration, all pass (`cd crypto-kat && cargo test`).
+- LunarCore-generated MeshCore adverts, channel and direct messages decode in
+  the independent `meshcoredecoder` package, advert signatures valid.
+- Upstream versions checked: MeshCore 1.19.0, Meshtastic 2.8.3, RNode 1.86,
+  Reticulum 1.6.2 (`tools/upstream_check.py`).
+
+### Node discovery (added later the same day, after a user report)
+
+User report: both phone apps connect but show no nodes. The radio was fine
+(MeshCore had already stored a repeater, `KPY4-Meshcore`). Meshtastic had three
+real gaps, all fixed and confirmed live against a stranger's node in range
+(`AllPlanets`, Heltec T114, SNR about -8 dB):
+
+- No node list: nodes heard while no app was attached were forgotten. Now up to
+  40 are kept in RAM and replayed to an app after its config download.
+- Our NodeInfo broadcast never asked for replies. The first one after entering
+  the mode / an app connecting now does (at most every 5 min).
+- A packet from a node we have no name for now triggers a direct NodeInfo
+  request to it (stock behaviour), once per node per 10 min.
+- `rx_rssi` was zig-zag encoded; it is a plain int32. Apps showed e.g. 167
+  instead of -84.
+
+The node list is not saved across reboots yet. MeshCore has no equivalent of
+"ask who is there" except the app's own Discover/advert tools: nodes appear
+when their adverts are heard, which can take hours.
+
+Open RF question: packets from that node read RSSI -84 dBm with SNR -8 dB,
+i.e. a noise floor near -76 dBm in 250 kHz as seen by the chip (after the
+front-end LNA). That is high; could be local interference at the bench or LNA
+gain. Not investigated.
+
+### NOT verified yet
+
+- **MeshCore over the air against a stock MeshCore node.** Needs the second
+  board flashed with stock MeshCore companion/repeater firmware.
+- **Bluetooth with v1.3.0**: MeshCore phone app over NUS (new code path) and
+  Meshtastic phone app (path unchanged, but worth a re-check). No BT adapter
+  on the dev box; needs a phone.
+- **Meshtastic over-the-air ack/node-info additions** against a stock node.
+- The OLED on the physical board (layouts were checked from host renders).
+- TX power at the antenna has not been measured.
 
 ## v1.2.7 (2026-08-19): Meshtastic TX PROVEN end-to-end (two-node session)
 

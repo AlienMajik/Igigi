@@ -17,8 +17,23 @@ pub mod crypto;
 #[path = "../../src/rnode.rs"]
 pub mod rnode;
 
+#[path = "../../src/sniff.rs"]
+pub mod sniff;
+
+#[path = "../../src/meshcore/mod.rs"]
+pub mod meshcore;
+
 #[path = "../../src/meshtastic/mod.rs"]
 pub mod meshtastic;
+
+#[path = "../../src/display.rs"]
+pub mod display;
+
+#[path = "../../src/ui.rs"]
+pub mod ui;
+
+#[cfg(test)]
+mod ui_render;
 
 /// ed25519.rs refers to this as `super::constant_time_eq`; mirrors src/crypto/mod.rs.
 #[inline]

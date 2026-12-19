@@ -19,6 +19,7 @@ pub mod chacha20;
 #[path = "../../../src/crypto/poly1305.rs"]
 pub mod poly1305;
 
+pub use crate::ed25519;
 pub use crate::x25519;
 
 // Helpers the firmware sources reach via crate::crypto:: / super:: —

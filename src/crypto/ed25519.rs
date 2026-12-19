@@ -579,6 +579,76 @@ impl Ed25519 {
     }
 
 
+    /// Expand a 32-byte seed into the 64-byte "expanded" private key used by
+    /// the orlp/ed25519 library (and therefore by MeshCore): the clamped
+    /// scalar `a` followed by the 32-byte nonce prefix.
+    pub fn expand_seed(seed: &PrivateKey) -> [u8; 64] {
+        let mut h = sha512(seed);
+        h[0] &= 248;
+        h[31] &= 127;
+        h[31] |= 64;
+        h
+    }
+
+    /// Public key for an expanded (orlp-format) private key: A = a*B.
+    pub fn public_key_expanded(expanded: &[u8; 64]) -> PublicKey {
+        let mut s = [0u8; 32];
+        s.copy_from_slice(&expanded[..32]);
+        s[0] &= 248;
+        s[31] &= 127;
+        s[31] |= 64;
+        basepoint().scalar_mul(&s).to_bytes()
+    }
+
+    /// Sign with an expanded (orlp-format) private key. Produces the same
+    /// signature as `sign()` when `expanded == expand_seed(seed)`.
+    pub fn sign_expanded(expanded: &[u8; 64], public_key: &PublicKey, message: &[u8]) -> Signature {
+        let mut s = [0u8; 32];
+        s.copy_from_slice(&expanded[..32]);
+
+        let b = basepoint();
+
+        let mut hasher_r = Sha512::new();
+        hasher_r.update(&expanded[32..]);
+        hasher_r.update(message);
+        let r = sc_reduce(&hasher_r.finalize());
+
+        let r_bytes = b.scalar_mul(&r).to_bytes();
+
+        let mut hasher_k = Sha512::new();
+        hasher_k.update(&r_bytes);
+        hasher_k.update(public_key);
+        hasher_k.update(message);
+        let k = sc_reduce(&hasher_k.finalize());
+
+        let s_scalar = sc_muladd(&k, &s, &r);
+
+        let mut sig = [0u8; 64];
+        sig[..32].copy_from_slice(&r_bytes);
+        sig[32..].copy_from_slice(&s_scalar);
+        Signature(sig)
+    }
+
+    /// Convert an Ed25519 public key (Edwards y) to its X25519 (Montgomery u)
+    /// form: u = (1 + y) / (1 - y). This is what orlp's ed25519_key_exchange
+    /// does before running the ladder.
+    pub fn to_montgomery(public_key: &PublicKey) -> [u8; 32] {
+        let y = Fe::from_bytes(public_key);
+        let one = Fe::one();
+        let num = one.add(&y);
+        let den = one.sub(&y);
+        num.mul(&den.invert()).to_bytes()
+    }
+
+    /// ECDH between an expanded Ed25519 private key and a peer's Ed25519
+    /// public key (orlp `ed25519_key_exchange`, as used by MeshCore).
+    pub fn key_exchange(expanded: &[u8; 64], their_public: &PublicKey) -> [u8; 32] {
+        let mut scalar = [0u8; 32];
+        scalar.copy_from_slice(&expanded[..32]);
+        let u = Self::to_montgomery(their_public);
+        super::x25519::x25519(&scalar, &u)
+    }
+
     pub fn verify(public_key: &PublicKey, message: &[u8], signature: &Signature) -> bool {
 
         let a_point = match ExtendedPoint::from_bytes(public_key) {

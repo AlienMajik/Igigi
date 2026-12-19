@@ -8,33 +8,61 @@ Multi-protocol mesh firmware for the Heltec WiFi LoRa 32 **V4** (ESP32-S3 + SX12
 - Meshtastic
 - RNode/KISS (Reticulum)
 
-The protocol is auto-detected from the first bytes an app sends, on every transport:
+The board runs **one mesh at a time** and remembers which. It boots straight
+back into the last one used, already listening, with no app attached.
 
-| Transport | How it works |
+**Switching is automatic.** Open an app and connect — the firmware recognises
+which app is talking and retunes the radio for it at once. There is no timeout
+to wait for and no reset: close Meshtastic, open MeshCore, and it follows.
+
+| Transport | How the app is recognised |
 |---|---|
-| USB-C (native USB-Serial-JTAG) | Byte stream fed through the protocol detector (MeshCore `AA 55`, Meshtastic `94 C3`, KISS `C0`, or `AT`) |
-| Header UART (GPIO43/44, 115200) | Same detection as USB |
-| BLE — Nordic UART Service | MeshCore / RNode clients; same byte-stream detection |
-| BLE — Meshtastic service | Meshtastic phone apps (toRadio/fromRadio/fromNum); selected by the GATT service itself |
+| USB-C (native USB-Serial-JTAG) | The app's opening bytes: Meshtastic `94 C3`, MeshCore companion `<` + length, RNode KISS detect `C0 08 73 C0`, or `AT` |
+| Header UART (GPIO43/44, 115200) | Same as USB |
+| BLE — Meshtastic service | Meshtastic phone apps (toRadio/fromRadio/fromNum) |
+| BLE — Nordic UART Service | MeshCore app (one companion frame per write) or Reticulum/Sideband (KISS stream) |
 
-The device advertises as **LunarCore** with both the Meshtastic service UUID and the
-Nordic UART Service UUID, so the Meshtastic app, MeshCore app, and Reticulum/Sideband
-can all find and connect to it. Whichever app connects and talks first claims the radio;
-the protocol resets after 30 s of serial silence or on BLE disconnect (`AT+SWITCH` forces it).
+The device advertises as **LunarCore** with both BLE services, so all three
+apps find it.
 
-### App support status (hardware-verified over BLE)
+| | Meshtastic | MeshCore | Reticulum |
+|---|---|---|---|
+| Radio | 906.875 MHz, LongFast (SF11/250 kHz), sync 0x2B | set by the app; default 910.525 MHz SF7/62.5 kHz, sync 0x12 | set by the host (RNode interface config) |
+| Identity | node number from the device key; owner name set in the app | its own Ed25519 identity, contacts, channels | none (the host owns identities) |
+| Saved across reboot | mode, owner name | mode, name, radio settings, contacts, channels | mode |
+| Repeats others' packets | yes (managed flooding, `AT+REPEATER=0` to stop) | only if "client repeat" is enabled in the app | never |
 
-- **Meshtastic** (iOS/Android): connects and stays connected; completes the config
-  handshake; reports as Heltec V4. Node list is empty until other Meshtastic nodes
-  are in range (US region / LongFast / default channel).
-- **MeshCore**: connects and shows the device; responds to the companion protocol
-  (device info, self info, set name/time/radio-params, contacts, messages). No BLE
-  PIN pairing required.
-- **Reticulum/RNode** (KISS): verified over USB (`DETECT`, firmware version); BLE NUS
-  uses the same byte-stream detection.
+### On-device screen and button
 
-Over-the-air mesh messaging between real nodes needs a second radio to test and was
-not verifiable on the bench.
+The OLED shows which mesh is active and how an app is attached. The **PRG**
+button drives it:
+
+- **Short press** — next page: Home, Radio, Mesh, Last message, System.
+- **Long press** — mode menu (Meshtastic / MeshCore / Reticulum / Send advert).
+  Short press moves, long press selects. This switches mesh without any app.
+- Incoming messages pop up for a few seconds. The screen sleeps after 5 minutes;
+  any press wakes it.
+
+### What has been verified
+
+Checked on a real Heltec V4 with each project's own client software over USB
+(`tools/apptest.sh`): the Meshtastic CLI, the MeshCore Python library, and a
+real Reticulum instance each connect, configure and transmit, back to back with
+no reset. MeshCore packets produced by LunarCore are also decoded and
+signature-checked by an independent MeshCore decoder. Meshtastic and Reticulum
+were earlier proven over the air against stock firmware (see STATUS.md).
+
+Not yet checked: MeshCore **over the air against a stock MeshCore node**, and
+MeshCore/Meshtastic over **Bluetooth** with the v1.3.0 firmware (the dev machine
+has no Bluetooth adapter). See STATUS.md.
+
+### Do not use the apps' firmware updaters
+
+LunarCore is its own firmware that speaks these protocols; it is not a build of
+Meshtastic, MeshCore or RNode. If an app offers to "update firmware", decline —
+that would replace LunarCore with the stock firmware. Update by flashing a new
+LunarCore build. `tools/upstream_check.py` reports when one of the three
+projects has released something newer than LunarCore was last checked against.
 
 ## Hardware (Heltec WiFi LoRa 32 V4)
 
@@ -66,7 +94,7 @@ reset tends to land back in download mode.
 
 Logs appear on both the header UART (GPIO43/44) and the USB-C port. As soon as an
 app sends protocol data over USB, logging is muted so log text can never corrupt
-protocol frames; it unmutes after 30 s of USB silence.
+protocol frames; it stays muted for as long as the app session lasts.
 
 ### Linux host note (important)
 
@@ -82,14 +110,19 @@ sudo udevadm control --reload-rules
 
 ### Known quirks
 
-- Boot takes ~30 s, most of it deriving the node identity with the (slow, software)
-  ed25519/x25519 implementations. The OLED shows the boot animation meanwhile.
+- Boot takes ~8 s (USB enumeration delay plus the boot animation).
 - Battery percentage is only meaningful with a battery attached to the JST connector.
 
 ## Repeater
 
-Enabled by default. Relays MeshCore packets when no app is connected. Disable with `AT+REPEATER=0`
-(AT commands work over USB, UART, or BLE NUS — type `AT+HELP` for the list).
+In Meshtastic mode the board rebroadcasts other nodes' packets like any Meshtastic client
+(hop limit decremented, duplicates suppressed). Disable with `AT+REPEATER=0`.
+
+## AT console
+
+Type `AT` commands over USB, UART or BLE NUS (`AT+HELP` lists them). `AT+MODE` shows the
+active mesh, `AT+MODE=1|2|3` selects Meshtastic / MeshCore / Reticulum, `AT+MCINFO` shows the
+MeshCore identity. The console also works between app sessions: pause a second, then type.
 
 ## License
 

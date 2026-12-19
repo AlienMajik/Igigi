@@ -13,6 +13,9 @@ pub enum Protocol {
     RNode,
 
     AtCommand,
+
+    /// MeshCore companion-app protocol ('<' len16 frame) on a byte stream.
+    Companion,
 }
 
 impl Protocol {
@@ -24,6 +27,7 @@ impl Protocol {
             Protocol::Meshtastic => "Meshtastic",
             Protocol::RNode => "RNode/KISS",
             Protocol::AtCommand => "AT Command",
+            Protocol::Companion => "MeshCore App",
         }
     }
 }

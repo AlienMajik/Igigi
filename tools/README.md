@@ -50,16 +50,13 @@ python3 -m venv rnsenv && ./rnsenv/bin/pip install rns
 SF8 / CR5. Success in the log is `is configured and powered up`.
 
 To confirm the radio actually keyed up (rather than the KISS layer merely accepting the
-bytes), wait ~35 s after RNS exits — the firmware resets its serial protocol after 30 s
-idle — then run `probe.py` and read the `TX:` counter from `AT+STATUS`.
+bytes), run `probe.py` after RNS exits and read the `TX:` counter from `AT+STATUS`.
 
 ## Notes
 
-- **The serial protocol latches.** Once the firmware auto-detects a protocol on the USB
-  port (AT, KISS, Meshtastic) it stays in that mode until 30 s of serial idle. So running
-  `probe.py` (AT) and then `kissprobe.py` (KISS) back-to-back makes the second one get
-  **no replies** — the board is still in AT mode. Reset the board (or wait 30 s for
-  `Serial idle 30s, resetting protocol`) between scripts that speak different protocols.
+- **No more protocol latch (v1.3.0).** Scripts that speak different protocols can run
+  back to back; the firmware switches on each app's hello. `AT` commands work between
+  sessions after a ~1 s pause.
 - Give the board ~4 s after a reset before probing, or boot-log text gets interleaved into
   the replies.
 - **ModemManager** is active on this box and probes `ttyACM` devices with AT commands,
@@ -67,3 +64,16 @@ idle — then run `probe.py` and read the `TX:` counter from `AT+STATUS`.
 - Firmware logs are muted on USB while an app is sending protocol data, so you cannot watch
   logs and run RNS on the same port at the same time. The UART header (GPIO43/44) always
   has the full log.
+
+## v1.3.0 additions
+
+- `apptest.sh` — the regression test. Drives the board with the Meshtastic CLI, the
+  MeshCore Python library and a real Reticulum instance in sequence with no reset and
+  checks the radio follows. Creates `testenv/` on first run. Expect `ALL PASS`.
+- `mcprobe.py` — raw MeshCore companion-protocol probe (no MeshCore software needed);
+  `--send "text"` posts to the Public channel.
+- `mclibtest.py` — the same through the official `meshcore` Python library.
+- `upstream_check.py` + `upstream.json` — reports when MeshCore, Meshtastic, RNode
+  firmware or Reticulum have a release newer than LunarCore was checked against.
+- The old `mtenv/` and `rnsenv/` were built for Python 3.13 and stopped working when
+  the system moved to 3.14; `testenv/` replaces them.

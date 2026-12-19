@@ -16,3 +16,4 @@ opt-level = 3
 
 [dependencies]
 heapless = "0.8"
+embedded-hal = "1.0"

@@ -183,6 +183,61 @@ pub struct Sx1262<SPI, NSS, RESET, BUSY, DIO1, CTX = NoFemCtx> {
 
     pub config: RadioConfig,
     state: RadioState,
+    image_cal: (u8, u8),
+    /// SNR of the last received packet in quarter-dB steps.
+    pub last_snr_q4: i8,
+}
+
+/// SX126x bandwidth code -> Hz.
+pub fn bandwidth_hz(code: u8) -> Option<u32> {
+    Some(match code {
+        0x00 => 7_810,
+        0x08 => 10_420,
+        0x01 => 15_630,
+        0x09 => 20_830,
+        0x02 => 31_250,
+        0x0A => 41_670,
+        0x03 => 62_500,
+        0x04 => 125_000,
+        0x05 => 250_000,
+        0x06 => 500_000,
+        _ => return None,
+    })
+}
+
+/// Nearest SX126x bandwidth code for a bandwidth in Hz.
+pub fn bandwidth_code(hz: u32) -> u8 {
+    const TABLE: [(u32, u8); 10] = [
+        (7_810, 0x00),
+        (10_420, 0x08),
+        (15_630, 0x01),
+        (20_830, 0x09),
+        (31_250, 0x02),
+        (41_670, 0x0A),
+        (62_500, 0x03),
+        (125_000, 0x04),
+        (250_000, 0x05),
+        (500_000, 0x06),
+    ];
+    let mut best = TABLE[7];
+    for e in TABLE {
+        if e.0.abs_diff(hz) < best.0.abs_diff(hz) {
+            best = e;
+        }
+    }
+    best.1
+}
+
+/// CalibrateImage parameters for the band containing `freq_hz`
+/// (SX1261/2 datasheet table 9-2).
+fn image_cal_for(freq_hz: u32) -> (u8, u8) {
+    match freq_hz / 1_000_000 {
+        0..=445 => (0x6B, 0x6F),
+        446..=600 => (0x75, 0x81),
+        601..=800 => (0xC1, 0xC5),
+        801..=880 => (0xD7, 0xDB),
+        _ => (0xE1, 0xE9),
+    }
 }
 
 /// Placeholder pin type for builds without a FEM CTX pin.
@@ -221,6 +276,8 @@ where
             fem_ctx: None,
             config: RadioConfig::default(),
             state: RadioState::Sleep,
+            image_cal: (0xE1, 0xE9),
+            last_snr_q4: 0,
         }
     }
 
@@ -286,6 +343,7 @@ where
             0xE9,
         ])?;
         self.wait_busy()?;
+        self.image_cal = (0xE1, 0xE9);
 
 
         self.write_command(&[opcode::SET_DIO2_AS_RF_SWITCH_CTRL, 0x01])?;
@@ -388,10 +446,10 @@ where
         log::info!("[SX1262] ===================================");
 
 
-        if config.spreading_factor < 7 || config.spreading_factor > 12 {
+        if config.spreading_factor < 5 || config.spreading_factor > 12 {
             return Err(RadioError::InvalidConfig);
         }
-        if config.bandwidth > 6 {
+        if bandwidth_hz(config.bandwidth).is_none() {
             return Err(RadioError::InvalidConfig);
         }
 
@@ -408,6 +466,15 @@ where
             (freq_reg >> 8) as u8,
             freq_reg as u8,
         ])?;
+
+        // Image rejection is calibrated per band; redo it when the band
+        // changes (the chip powers up calibrated for 902-928 MHz only).
+        let cal = image_cal_for(config.frequency);
+        if cal != self.image_cal {
+            self.write_command(&[opcode::CALIBRATE_IMAGE, cal.0, cal.1])?;
+            self.wait_busy()?;
+            self.image_cal = cal;
+        }
 
 
         self.write_command(&[
@@ -427,17 +494,9 @@ where
         ])?;
 
 
-        let bw_hz: u32 = match config.bandwidth {
-            0x00 => 7_810,
-            0x01 => 15_630,
-            0x02 => 31_250,
-            0x03 => 62_500,
-            0x04 => 125_000,
-            0x05 => 250_000,
-            0x06 => 500_000,
-            _ => 125_000,
-        };
-        let symbol_time_us = ((1u32 << config.spreading_factor) * 1_000_000) / bw_hz;
+        let bw_hz: u32 = bandwidth_hz(config.bandwidth).unwrap_or(125_000);
+        let symbol_time_us =
+            (((1u64 << config.spreading_factor) * 1_000_000) / bw_hz as u64) as u32;
         let ldro_required = symbol_time_us > 16380;
         let ldro = if config.ldro || ldro_required { 0x01 } else { 0x00 };
         self.write_command(&[
@@ -451,6 +510,11 @@ where
 
         let header_type = if config.implicit_header { 0x01 } else { 0x00 };
         let crc_type = if config.crc_enabled { 0x01 } else { 0x00 };
+        let mut config = config.clone();
+        if config.spreading_factor < 7 && config.preamble_length < 12 {
+            config.preamble_length = 12;
+        }
+        let config = &config;
         self.write_command(&[
             opcode::SET_PACKET_PARAMS,
             (config.preamble_length >> 8) as u8,
@@ -669,6 +733,7 @@ where
         let mut pkt_status = [0u8; 5];
         self.transfer(&[opcode::GET_PACKET_STATUS, 0, 0, 0, 0], &mut pkt_status)?;
         let rssi = -(pkt_status[2] as i16 / 2);
+        self.last_snr_q4 = pkt_status[3] as i8;
         let snr = pkt_status[3] as i8 / 4;
 
 

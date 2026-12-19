@@ -369,6 +369,20 @@ pub struct MeshtasticHandler {
 
     pub user: Option<User>,
 
+    /// Owner names shown to other nodes (set from the app, saved by main).
+    pub long_name: heapless::String<39>,
+    pub short_name: heapless::String<4>,
+    /// The app changed the owner names; main persists them and clears this.
+    pub owner_dirty: bool,
+
+    /// Nodes heard on the mesh (from their NodeInfo), so an app that
+    /// connects later still learns about them.
+    pub nodes: Vec<KnownNode, MAX_KNOWN_NODES>,
+    /// Next stored node to hand to the app after its config download.
+    replay_cursor: Option<usize>,
+    /// Bumped each time an app asks for its config (i.e. connects).
+    pub config_requests: u32,
+
     parser: MeshtasticParser,
 
 
@@ -379,7 +393,101 @@ pub struct MeshtasticHandler {
     config_channel_index: u8,
 }
 
+pub const MAX_KNOWN_NODES: usize = 40;
+
+/// A node heard on the mesh: its number and the User record it announced.
+#[derive(Debug, Clone)]
+pub struct KnownNode {
+    pub num: u32,
+    pub user: Vec<u8, 100>,
+    pub snr: f32,
+    pub rssi: i32,
+    pub channel: u8,
+    /// Order of arrival, for evicting the stalest entry.
+    pub seq: u32,
+}
+
 impl MeshtasticHandler {
+
+    /// Remember (or refresh) a node from a NodeInfo packet it sent.
+    fn remember_node(&mut self, pkt: &MeshPacket) {
+        let d = match pkt.payload {
+            PacketPayload::Decoded(ref d) if d.port == PortNum::NodeInfo => d,
+            _ => return,
+        };
+        if pkt.from == self.node_id || pkt.from == 0 || d.payload.is_empty() {
+            return;
+        }
+        let user = match Vec::from_slice(&d.payload) {
+            Ok(u) => u,
+            Err(_) => return,
+        };
+        let seq = self.nodes.iter().map(|n| n.seq).max().unwrap_or(0).wrapping_add(1);
+        let node = KnownNode {
+            num: pkt.from,
+            user,
+            snr: pkt.rx_snr,
+            rssi: pkt.rx_rssi,
+            channel: pkt.channel,
+            seq,
+        };
+        if let Some(slot) = self.nodes.iter_mut().find(|n| n.num == pkt.from) {
+            *slot = node;
+        } else if self.nodes.is_full() {
+            if let Some(slot) = self.nodes.iter_mut().min_by_key(|n| n.seq) {
+                *slot = node;
+            }
+        } else {
+            let _ = self.nodes.push(node);
+        }
+    }
+
+    /// Do we have this node's name yet?
+    pub fn knows_node(&self, num: u32) -> bool {
+        num == self.node_id || self.nodes.iter().any(|n| n.num == num)
+    }
+
+    /// True while stored nodes are still waiting to be handed to the app.
+    pub fn replay_pending(&self) -> bool {
+        self.replay_cursor.is_some()
+    }
+
+    /// The next stored node, as the NodeInfo packet the app would have seen
+    /// had it been connected when the node announced itself.
+    pub fn next_replay(&mut self) -> Option<Vec<u8, MAX_MESSAGE_SIZE>> {
+        let i = self.replay_cursor?;
+        let node = match self.nodes.get(i) {
+            Some(n) => n.clone(),
+            None => {
+                self.replay_cursor = None;
+                return None;
+            }
+        };
+        self.replay_cursor = Some(i + 1);
+        let pkt = MeshPacket {
+            from: node.num,
+            to: 0xFFFF_FFFF,
+            channel: node.channel,
+            id: self.next_packet_id(),
+            hop_limit: 0,
+            want_ack: false,
+            priority: Priority::Default,
+            rx_time: 0,
+            rx_snr: node.snr,
+            rx_rssi: node.rssi,
+            payload: PacketPayload::Decoded(DataPayload {
+                port: PortNum::NodeInfo,
+                payload: Vec::from_slice(&node.user).ok()?,
+                want_response: false,
+                dest: 0,
+                source: 0,
+                request_id: 0,
+                reply_id: 0,
+                emoji: 0,
+            }),
+        };
+        encode_fromradio_packet(&pkt)
+    }
 
     pub fn new(node_id: u32) -> Self {
         Self {
@@ -391,6 +499,22 @@ impl MeshtasticHandler {
             tx_count: 0,
             position: None,
             user: None,
+            long_name: {
+                use core::fmt::Write;
+                let mut n = heapless::String::new();
+                let _ = write!(n, "LunarCore {:04x}", node_id & 0xFFFF);
+                n
+            },
+            short_name: {
+                use core::fmt::Write;
+                let mut n = heapless::String::new();
+                let _ = write!(n, "{:04x}", node_id & 0xFFFF);
+                n
+            },
+            owner_dirty: false,
+            nodes: Vec::new(),
+            replay_cursor: None,
+            config_requests: 0,
             parser: MeshtasticParser::new(),
             pending_responses: heapless::Deque::new(),
             config_request_id: 0,
@@ -438,6 +562,7 @@ impl MeshtasticHandler {
         let decrypted = self.decrypt_packet(&packet)?;
 
         self.rx_count += 1;
+        self.remember_node(&decrypted);
 
         Some(decrypted)
     }
@@ -489,7 +614,6 @@ impl MeshtasticHandler {
         let data = DataPayload {
             port,
             payload: Vec::from_slice(payload).ok()?,
-            want_response: want_ack,
             ..Default::default()
         };
 
@@ -529,9 +653,178 @@ impl MeshtasticHandler {
 
 
     pub fn create_node_info_packet(&mut self) -> Option<Vec<u8, 256>> {
-        let user = self.user.as_ref()?;
-        let encoded = protobuf::encode_user(user)?;
-        self.create_packet(0xFFFFFFFF, PortNum::NodeInfo, &encoded, false)
+        self.create_node_info_to(0xFFFFFFFF, 0, false)
+    }
+
+    /// Our User record for the mesh; `request_id` is set when this answers
+    /// another node's request; `want_replies` asks every node in range to
+    /// answer with its own NodeInfo (how stock firmware discovers neighbours).
+    pub fn create_node_info_to(
+        &mut self,
+        to: u32,
+        request_id: u32,
+        want_replies: bool,
+    ) -> Option<Vec<u8, 256>> {
+        let user = self.encode_user();
+        let data = DataPayload {
+            port: PortNum::NodeInfo,
+            payload: Vec::from_slice(&user).ok()?,
+            request_id,
+            want_response: want_replies,
+            ..Default::default()
+        };
+        let encoded = protobuf::encode_data(&data)?;
+        let id = self.next_packet_id();
+        self.create_packet_raw(to, id, 0, DEFAULT_HOP_LIMIT, false, &encoded)
+    }
+
+    /// Routing ACK for a packet another node sent us with want_ack:
+    /// Data { portnum = ROUTING, payload = Routing { error_reason = NONE },
+    /// request_id = the packet being acknowledged }.
+    pub fn create_ack(&mut self, to: u32, request_id: u32, channel_index: u8) -> Option<Vec<u8, 256>> {
+        let data = DataPayload {
+            port: PortNum::Routing,
+            payload: Vec::from_slice(&[0x18, 0x00]).ok()?,
+            request_id,
+            ..Default::default()
+        };
+        let encoded = protobuf::encode_data(&data)?;
+        let id = self.next_packet_id();
+        self.create_packet_raw(to, id, channel_index, DEFAULT_HOP_LIMIT, false, &encoded)
+    }
+
+    /// Encrypt and frame an already-encoded Data message. Used for packets
+    /// from the app so its packet id and every Data field (reply id, emoji,
+    /// want_response, ...) reach the mesh exactly as the app wrote them --
+    /// the id is what delivery acknowledgements are matched on.
+    pub fn create_packet_raw(
+        &mut self,
+        to: u32,
+        id: u32,
+        channel_index: u8,
+        hop_limit: u8,
+        want_ack: bool,
+        data: &[u8],
+    ) -> Option<Vec<u8, 256>> {
+        let id = if id != 0 { id } else { self.next_packet_id() };
+        let channel = match channel_index {
+            0 => &self.primary_channel,
+            n => self
+                .secondary_channels
+                .get(n as usize - 1)
+                .and_then(|c| c.as_ref())
+                .unwrap_or(&self.primary_channel),
+        };
+        let encrypted = channel.encrypt(id, self.node_id, data)?;
+        let lora_packet = packet::build_lora_packet(
+            self.node_id,
+            to,
+            id,
+            channel.hash(),
+            hop_limit.clamp(1, 7),
+            want_ack,
+            &encrypted,
+        )?;
+        self.tx_count += 1;
+        Some(lora_packet)
+    }
+
+    /// FromRadio routing ACK for the app: "packet `request_id` was heard".
+    pub fn encode_app_ack(&mut self, request_id: u32) -> Option<Vec<u8, MAX_MESSAGE_SIZE>> {
+        let ack = MeshPacket {
+            from: self.node_id,
+            to: self.node_id,
+            channel: 0,
+            id: self.next_packet_id(),
+            hop_limit: 0,
+            want_ack: false,
+            priority: Priority::Ack,
+            rx_time: 0,
+            rx_snr: 0.0,
+            rx_rssi: 0,
+            payload: PacketPayload::Decoded(DataPayload {
+                port: PortNum::Routing,
+                payload: Vec::new(),
+                want_response: false,
+                dest: 0,
+                source: 0,
+                request_id,
+                reply_id: 0,
+                emoji: 0,
+            }),
+        };
+        encode_fromradio_packet(&ack)
+    }
+
+    /// Owner names as one blob for persistent storage: long \0 short.
+    pub fn owner_blob(&self) -> Vec<u8, 48> {
+        let mut b = Vec::new();
+        let _ = b.extend_from_slice(self.long_name.as_bytes());
+        let _ = b.push(0);
+        let _ = b.extend_from_slice(self.short_name.as_bytes());
+        b
+    }
+
+    pub fn load_owner(&mut self, blob: &[u8]) {
+        let mut parts = blob.splitn(2, |&c| c == 0);
+        if let (Some(l), Some(s)) = (parts.next(), parts.next()) {
+            self.set_owner_names(l, s);
+        }
+    }
+
+    fn set_owner_names(&mut self, long: &[u8], short: &[u8]) {
+        fn fit<const N: usize>(src: &[u8]) -> Option<heapless::String<N>> {
+            let t = core::str::from_utf8(src).ok()?;
+            let mut out = heapless::String::new();
+            for c in t.chars() {
+                if out.push(c).is_err() {
+                    break;
+                }
+            }
+            if out.is_empty() { None } else { Some(out) }
+        }
+        if let Some(l) = fit::<39>(long) {
+            self.long_name = l;
+        }
+        if let Some(sh) = fit::<4>(short) {
+            self.short_name = sh;
+        }
+    }
+
+    /// AdminMessage.set_owner: a User message with long_name(2)/short_name(3).
+    fn apply_set_owner(&mut self, user: &[u8]) {
+        let mut long: &[u8] = &[];
+        let mut short: &[u8] = &[];
+        let mut i = 0;
+        while i < user.len() {
+            let tag = user[i];
+            i += 1;
+            match tag & 0x07 {
+                0 => {
+                    let (_, c) = decode_varint(&user[i..]);
+                    i += c;
+                }
+                2 => {
+                    let (len, c) = decode_varint(&user[i..]);
+                    i += c;
+                    let end = match i.checked_add(len as usize) {
+                        Some(e) if e <= user.len() => e,
+                        _ => return,
+                    };
+                    match tag >> 3 {
+                        2 => long = &user[i..end],
+                        3 => short = &user[i..end],
+                        _ => {}
+                    }
+                    i = end;
+                }
+                5 => i += 4,
+                1 => i += 8,
+                _ => return,
+            }
+        }
+        self.set_owner_names(long, short);
+        self.owner_dirty = true;
     }
 
 
@@ -765,8 +1058,15 @@ impl MeshtasticHandler {
                     if let Some(qs) = self.encode_queue_status(pkt.id) {
                         let _ = self.pending_responses.push_front(qs);
                     }
-                    self.create_packet(pkt.to, pkt.port, &pkt.payload, pkt.want_ack)
-                        .map(ToRadioResponse::LoRaPacket)
+                    self.create_packet_raw(
+                        pkt.to,
+                        pkt.id,
+                        pkt.channel,
+                        pkt.hop_limit,
+                        pkt.want_ack,
+                        &pkt.data_raw,
+                    )
+                    .map(ToRadioResponse::LoRaPacket)
                 }
             }
 
@@ -831,7 +1131,9 @@ impl MeshtasticHandler {
         // Admin GET requests: the app blocks its connection flow on these
         // (it retries canned-messages/ringtone and disconnects if unanswered).
         if pkt.port == PortNum::Admin && !pkt.payload.is_empty() {
-            let admin_field = pkt.payload[0] >> 3;
+            // Field numbers above 15 (set_owner = 32, ...) use a two-byte tag.
+            let (admin_tag, tag_len) = decode_varint(&pkt.payload);
+            let admin_field = (admin_tag >> 3) as u32;
             let mut admin_resp: Vec<u8, 160> = Vec::new();
             match admin_field {
                 // get_owner_request(3) -> get_owner_response(4): User
@@ -881,8 +1183,22 @@ impl MeshtasticHandler {
                     let _ = write_tag(17, WIRE_LEN, &mut admin_resp);
                     let _ = encode_varint(0, &mut admin_resp);
                 }
-                // Sets (set_owner=32, set_channel=33, set_config=34, …): the
-                // routing ACK below is all the app needs.
+                // set_owner(32): User.
+                32 => {
+                    if pkt.payload.len() > tag_len {
+                        let (len, c) = decode_varint(&pkt.payload[tag_len..]);
+                        let start = tag_len + c;
+                        if let Some(end) = start.checked_add(len as usize) {
+                            if end <= pkt.payload.len() {
+                                let mut user: Vec<u8, MAX_LORA_PAYLOAD> = Vec::new();
+                                let _ = user.extend_from_slice(&pkt.payload[start..end]);
+                                self.apply_set_owner(&user);
+                            }
+                        }
+                    }
+                }
+                // Other sets (set_channel=33, set_config=34, …): the routing
+                // ACK below is all the app needs.
                 _ => {}
             }
             if !admin_resp.is_empty() {
@@ -1037,6 +1353,11 @@ impl MeshtasticHandler {
             }
         }
 
+        if config_id != NONCE_ONLY_CONFIG {
+            // Follow the download with every node heard so far.
+            self.replay_cursor = Some(0);
+        }
+        self.config_requests = self.config_requests.wrapping_add(1);
         if let Some(complete) = self.encode_config_complete(config_id) {
             let _ = self.pending_responses.push_back(complete);
         }
@@ -1204,35 +1525,21 @@ impl MeshtasticHandler {
 
 
     /// Encode our User protobuf (id, long/short name, hw_model).
-    fn encode_user(&self) -> Vec<u8, 64> {
-        let mut user: Vec<u8, 64> = Vec::new();
+    fn encode_user(&self) -> Vec<u8, 96> {
+        let mut user: Vec<u8, 96> = Vec::new();
 
         let id_str = format_node_id(self.node_id);
         let _ = write_tag(1, WIRE_LEN, &mut user);
         let _ = encode_varint(id_str.len() as u64, &mut user);
         let _ = user.extend_from_slice(id_str.as_bytes());
 
-        if let Some(ref u) = self.user {
-            let _ = write_tag(2, WIRE_LEN, &mut user);
-            let _ = encode_varint(u.long_name.len() as u64, &mut user);
-            let _ = user.extend_from_slice(&u.long_name);
-        } else {
-            let name = b"LunarNode";
-            let _ = write_tag(2, WIRE_LEN, &mut user);
-            let _ = encode_varint(name.len() as u64, &mut user);
-            let _ = user.extend_from_slice(name);
-        }
+        let _ = write_tag(2, WIRE_LEN, &mut user);
+        let _ = encode_varint(self.long_name.len() as u64, &mut user);
+        let _ = user.extend_from_slice(self.long_name.as_bytes());
 
-        if let Some(ref u) = self.user {
-            let _ = write_tag(3, WIRE_LEN, &mut user);
-            let _ = encode_varint(u.short_name.len() as u64, &mut user);
-            let _ = user.extend_from_slice(&u.short_name);
-        } else {
-            let short = b"LNOD";
-            let _ = write_tag(3, WIRE_LEN, &mut user);
-            let _ = encode_varint(short.len() as u64, &mut user);
-            let _ = user.extend_from_slice(short);
-        }
+        let _ = write_tag(3, WIRE_LEN, &mut user);
+        let _ = encode_varint(self.short_name.len() as u64, &mut user);
+        let _ = user.extend_from_slice(self.short_name.as_bytes());
 
         // User.hw_model(5) = 110 (HELTEC_V4); role stays default CLIENT
         let _ = write_tag(5, WIRE_VARINT, &mut user);
@@ -1452,6 +1759,9 @@ pub struct ParsedToRadioPacket {
     pub port: PortNum,
     pub payload: Vec<u8, MAX_LORA_PAYLOAD>,
     pub want_response: bool,
+    /// The Data message exactly as the app encoded it.
+    pub data_raw: Vec<u8, MAX_LORA_PAYLOAD>,
+    pub hop_limit: u8,
 }
 
 /// Parse ToRadio { packet: MeshPacket } per the real protobuf schema:
@@ -1480,6 +1790,8 @@ pub fn parse_toradio_meshpacket(payload: &[u8]) -> Option<ParsedToRadioPacket> {
         port: PortNum::Unknown,
         payload: Vec::new(),
         want_response: false,
+        data_raw: Vec::new(),
+        hop_limit: DEFAULT_HOP_LIMIT,
     };
 
     let mut idx = 0;
@@ -1494,6 +1806,7 @@ pub fn parse_toradio_meshpacket(payload: &[u8]) -> Option<ParsedToRadioPacket> {
                 idx += consumed;
                 match field {
                     3 => pkt.channel = val as u8,
+                    9 => pkt.hop_limit = (val as u8).min(7),
                     10 => pkt.want_ack = val != 0,
                     _ => {}
                 }
@@ -1521,6 +1834,8 @@ pub fn parse_toradio_meshpacket(payload: &[u8]) -> Option<ParsedToRadioPacket> {
                 if field == 4 {
                     // Data submessage
                     let data = &mp[idx..sub_end];
+                    pkt.data_raw.clear();
+                    let _ = pkt.data_raw.extend_from_slice(data);
                     let mut d = 0;
                     while d < data.len() {
                         let dtag = data[d];
@@ -1703,7 +2018,9 @@ pub fn encode_fromradio_packet(packet: &MeshPacket) -> Option<Vec<u8, MAX_MESSAG
 
     if packet.rx_rssi != 0 {
         if !write_tag(12, WIRE_VARINT, &mut mesh_buf) { return None; }
-        if !encode_sint32(packet.rx_rssi, &mut mesh_buf) { return None; }
+        // rx_rssi is a plain int32 in mesh.proto (not zig-zag): negatives
+        // are sign-extended to a 64-bit varint.
+        if !encode_varint(packet.rx_rssi as i64 as u64, &mut mesh_buf) { return None; }
     }
 
 
@@ -1920,5 +2237,63 @@ mod tests {
 
         let parsed = handler.parse_serial_frame(&frame).unwrap();
         assert_eq!(&parsed[..], payload);
+    }
+}
+
+#[cfg(test)]
+mod node_list_tests {
+    use super::*;
+
+    #[test]
+    fn heard_nodes_are_replayed_to_an_app_that_connects_later() {
+        let mut ours = MeshtasticHandler::new(0x1111_1111);
+        let mut theirs = MeshtasticHandler::new(0x2222_2222);
+
+        // A neighbour announces itself while no app is attached.
+        let air = theirs.create_node_info_to(0xFFFF_FFFF, 0, true).unwrap();
+        let pkt = ours.process_lora_packet(&air, -80, 6.0).expect("decodes");
+        match pkt.payload {
+            PacketPayload::Decoded(ref d) => {
+                assert_eq!(d.port, PortNum::NodeInfo);
+                assert!(d.want_response, "discovery request must ask for replies");
+            }
+            _ => panic!("not decoded"),
+        }
+        assert_eq!(ours.nodes.len(), 1);
+        assert_eq!(ours.nodes[0].num, 0x2222_2222);
+        // Hearing it again refreshes rather than duplicates.
+        let air = theirs.create_node_info_packet().unwrap();
+        ours.process_lora_packet(&air, -80, 6.0).unwrap();
+        assert_eq!(ours.nodes.len(), 1);
+        // Our own packets never land in the list.
+        let own = ours.create_node_info_packet().unwrap();
+        ours.process_lora_packet(&own, -80, 6.0);
+        assert_eq!(ours.nodes.len(), 1);
+
+        // Nothing to replay until an app asks for its config.
+        assert!(!ours.replay_pending());
+        let mut frame = MeshtasticFrame::new();
+        frame.payload.extend_from_slice(&[0x18, 0x07]).unwrap();
+        ours.process_toradio(&frame);
+        while ours.poll_pending_response().is_some() {}
+        assert!(ours.replay_pending());
+        let fr = ours.next_replay().expect("one stored node");
+        // FromRadio.packet (tag 0x12) carrying the neighbour's number.
+        assert_eq!(fr[0], 0x12);
+        assert!(fr.windows(4).any(|w| w == 0x2222_2222u32.to_le_bytes()));
+        assert!(ours.next_replay().is_none());
+        assert!(!ours.replay_pending());
+    }
+
+    #[test]
+    fn node_list_evicts_the_stalest_entry_when_full() {
+        let mut ours = MeshtasticHandler::new(1);
+        for n in 0..(MAX_KNOWN_NODES as u32 + 5) {
+            let mut other = MeshtasticHandler::new(0x1000 + n);
+            let air = other.create_node_info_packet().unwrap();
+            ours.process_lora_packet(&air, -90, 1.0).unwrap();
+        }
+        assert_eq!(ours.nodes.len(), MAX_KNOWN_NODES);
+        assert!(ours.nodes.iter().all(|k| k.num >= 0x1005));
     }
 }

@@ -25,3 +25,6 @@ Thumbs.db
 /tools/rnsconfig/interfaces/
 tools/__pycache__/
 tools/mtenv/
+
+# host test environments
+/tools/testenv/

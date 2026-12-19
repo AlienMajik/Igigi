@@ -25,6 +25,13 @@ const USB_LOG_MUTE_MS: u32 = 30_000;
 
 static LAST_USB_RX_MS: AtomicU32 = AtomicU32::new(0);
 static LOGS_MUTED: AtomicBool = AtomicBool::new(false);
+/// An app session is live on the USB port: logs stay muted however quiet the
+/// app is (a silent listener must not get console text in its data stream).
+static SESSION_HELD: AtomicBool = AtomicBool::new(false);
+
+pub fn hold_mute(held: bool) {
+    SESSION_HELD.store(held, Ordering::SeqCst);
+}
 
 // ESP32-S3 USB-Serial-JTAG EP1 data/status registers (TRM chapter 30).
 const USJ_EP1_REG: *mut u32 = esp_idf_sys::DR_REG_USB_SERIAL_JTAG_BASE as *mut u32;
@@ -74,6 +81,9 @@ pub fn unmute_logs() {
 /// Unmute once USB has been idle long enough for the protocol to have reset.
 pub fn maybe_unmute(now: u32) {
     if LOGS_MUTED.load(Ordering::SeqCst) {
+        if SESSION_HELD.load(Ordering::SeqCst) {
+            return;
+        }
         let last = LAST_USB_RX_MS.load(Ordering::Relaxed);
         // Signed: `last` may be a few ms ahead of `now` when bytes arrived in
         // the same main-loop iteration; unsigned underflow would unmute (and

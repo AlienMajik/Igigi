@@ -445,6 +445,42 @@ impl BleManager {
         data.len()
     }
 
+    /// Largest notification payload for a subscribed NUS client, or None
+    /// when that connection is gone / not subscribed.
+    pub fn nus_max_payload(&self, conn_handle: u16) -> Option<usize> {
+        critical_section::with(|cs| {
+            BLE_STATE.borrow(cs).borrow().as_ref().and_then(|state| {
+                state
+                    .connections
+                    .iter()
+                    .flatten()
+                    .find(|c| c.handle == conn_handle && c.nus_tx_notify)
+                    .map(|c| c.max_payload())
+            })
+        })
+    }
+
+    pub fn is_connected(&self, conn_handle: u16) -> bool {
+        critical_section::with(|cs| {
+            BLE_STATE
+                .borrow(cs)
+                .borrow()
+                .as_ref()
+                .map(|state| state.connections.iter().flatten().any(|c| c.handle == conn_handle))
+                .unwrap_or(false)
+        })
+    }
+
+    /// Send one whole frame as a single notification (MeshCore companion
+    /// framing is one frame per notification). Returns false if it could not
+    /// be sent right now.
+    pub fn nus_send_frame(&self, conn_handle: u16, data: &[u8]) -> bool {
+        if !self.initialized {
+            return false;
+        }
+        notify(conn_handle, nus_tx_handle(), data).is_ok()
+    }
+
     /// Queue a Meshtastic fromRadio payload for BLE clients (delivered via read
     /// of the fromRadio characteristic after a fromNum notification).
     pub fn queue_from_radio(&self, data: &[u8]) -> Result<(), BleError> {
