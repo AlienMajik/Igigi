@@ -65,7 +65,7 @@ pub enum DecryptResult {
     },
 }
 
-const FIRMWARE_VERSION: &str = "LunarCore v1.3.0";
+const FIRMWARE_VERSION: &str = "LunarCore v1.3.1";
 const BAUD_RATE: u32 = 115200;
 const RX_BUFFER_SIZE: usize = 512;
 const DEFAULT_FREQUENCY: u32 = 915_000_000;
@@ -98,6 +98,8 @@ const PIN_OLED_RST: i32 = 21;
 
 static SYSTEM_TICKS: AtomicU32 = AtomicU32::new(0);
 static LAST_ACTIVITY: AtomicU32 = AtomicU32::new(0);
+/// Front-end chip found at boot: 0 unknown, 1 GC1109 (V4.2), 2 KCT8103L (V4.3).
+static FEM_TYPE: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone)]
 struct NodeIdentity {
@@ -1088,6 +1090,27 @@ where
             let _ = uart.write(b" BW ");
             write_u32(uart, sx1262::bandwidth_hz(self.radio.config.bandwidth).unwrap_or(0));
             let _ = uart.write(b" Hz\r\nOK\r\n");
+        } else if cmd.starts_with(b"AT+FEM") {
+            let _ = uart.write(match FEM_TYPE.load(Ordering::Relaxed) {
+                1 => b"FEM: GC1109 (V4.2)\r\n" as &[u8],
+                2 => b"FEM: KCT8103L (V4.3)\r\n",
+                _ => b"FEM: unknown\r\n",
+            });
+            let _ = uart.write(if self.radio.lna_bypass { b"LNA: bypass\r\nOK\r\n" as &[u8] } else { b"LNA: on\r\nOK\r\n" });
+        } else if cmd.starts_with(b"AT+LNA=") {
+            self.radio.lna_bypass = cmd.get(7) == Some(&b'0');
+            let _ = self.radio.start_rx(0);
+            let _ = uart.write(b"OK\r\n");
+        } else if cmd.starts_with(b"AT+NOISE") {
+            let mut sum: i32 = 0;
+            let mut n: i32 = 0;
+            for _ in 0..64 {
+                if let Ok(r) = self.radio.get_rssi() { sum += r as i32; n += 1; }
+                FreeRtos::delay_ms(5);
+            }
+            let _ = uart.write(b"NOISE: ");
+            write_i16(uart, if n > 0 { (sum / n) as i16 } else { 0 });
+            let _ = uart.write(b" dBm\r\nOK\r\n");
         } else if cmd.starts_with(b"AT+MCINFO") {
             let _ = uart.write(b"MeshCore name: ");
             let _ = uart.write(self.meshcore.prefs.name_str().as_bytes());
@@ -1155,6 +1178,9 @@ where
             let _ = uart.write(b" AT+TXPOWER=n - Set TX power\r\n");
             let _ = uart.write(b" AT+RX - Start RX mode\r\n");
             let _ = uart.write(b" AT+RSSI - Get RSSI\r\n");
+            let _ = uart.write(b" AT+NOISE - Average noise level\r\n");
+            let _ = uart.write(b" AT+FEM - Front-end chip and LNA state\r\n");
+            let _ = uart.write(b" AT+AGC - Reset receiver gain control\r\n");
             let _ = uart.write(b" AT+RESET - Reset radio\r\n");
             let _ = uart.write(b" AT+SWITCH - End session, listen for apps\r\n");
             let _ = uart.write(b" AT+MODE - Show radio mode\r\n");
@@ -2424,8 +2450,17 @@ fn run_lunarcore() -> ! {
     //   GPIO46 = CPS on V4.2 (HIGH = full PA); unused by the V4.3 FEM
     //   GPIO5  = CTX on V4.3 (HIGH = TX PA path, LOW = RX LNA path); unused on V4.2
     // TX/RX path switching on V4.2 is done by SX1262 DIO2 (SetDio2AsRfSwitchCtrl).
-    let mut fem_en = PinDriver::output(peripherals.pins.gpio2).unwrap();
     let mut vfem = PinDriver::output(peripherals.pins.gpio7).unwrap();
+    vfem.set_high().unwrap();
+    FreeRtos::delay_ms(2);
+    // Same test stock Meshtastic uses: with the FEM rail up, CSD reads HIGH
+    // on the KCT8103L (V4.3) and LOW on the GC1109 (V4.2).
+    let csd_in = PinDriver::input(peripherals.pins.gpio2).unwrap();
+    FreeRtos::delay_ms(2);
+    let is_kct = csd_in.is_high();
+    FEM_TYPE.store(if is_kct { 2 } else { 1 }, Ordering::Relaxed);
+    log::info!("[INIT] FEM detected: {}", if is_kct { "KCT8103L (V4.3)" } else { "GC1109 (V4.2)" });
+    let mut fem_en = csd_in.into_output().unwrap();
     let mut fem_pa = PinDriver::output(peripherals.pins.gpio46).unwrap();
     let fem_ctx = PinDriver::output(peripherals.pins.gpio5).unwrap();
     fem_en.set_high().unwrap();
@@ -2507,6 +2542,9 @@ fn run_lunarcore() -> ! {
     let mut shown_msg_count = 0u32;
     let mut radio_ok = true;
     let mut last_radio_check = 0u32;
+    let mut last_agc_check = 0u32;
+    let mut last_agc_reset = 0u32;
+    let mut last_good_rx: Option<u32> = None;
 
     // Discard bytes left in the RX paths by the flasher (esptool SLIP frames
     // contain 0xC0, which would otherwise spuriously trigger KISS detection
@@ -2610,6 +2648,7 @@ fn run_lunarcore() -> ! {
                 if (irq & 0x02 != 0) && (irq & 0x40 == 0) {
                     match lunarcore.radio.read_packet() {
                         Ok((data, rssi, snr)) => {
+                            last_good_rx = Some(now);
                             lunarcore.stats.record_rx(data.len(), rssi, snr);
                             log::info!(
                                 "[RADIO] RX {} bytes, RSSI {} dBm, SNR {}",
@@ -2650,6 +2689,32 @@ fn run_lunarcore() -> ! {
             battery_check_interval = now;
             if let Ok(adc_value) = adc1.read(&mut battery_channel) {
                 lunarcore.update_battery(adc_value as u32);
+            }
+        }
+
+        // Receiver gain can latch wrong after strong interference (stock
+        // Meshtastic does the same): once a minute, if nothing has been
+        // decoded for a minute -- or a day has passed regardless -- reset it.
+        // It takes the radio off the air for ~100 ms, so never mid-frame or
+        // with something waiting to send.
+        if now.wrapping_sub(last_agc_check) >= 60_000 {
+            last_agc_check = now;
+            let hearing = last_good_rx.map_or(false, |t| now.wrapping_sub(t) < 60_000);
+            let forced = now.wrapping_sub(last_agc_reset) >= 24 * 60 * 60 * 1000;
+            if lunarcore.rx_active
+                && (!hearing || forced)
+                && !lunarcore.air_is_busy(now)
+                && lunarcore.mt_out.is_empty()
+                && lunarcore.radio.state() == RadioState::Rx
+            {
+                match lunarcore.radio.reset_agc() {
+                    Ok(()) => last_agc_reset = now,
+                    Err(e) => {
+                        log::warn!("[RADIO] AGC reset failed: {:?}", e);
+                        let _ = lunarcore.radio.init();
+                        lunarcore.rx_active = lunarcore.radio.start_rx(0).is_ok();
+                    }
+                }
             }
         }
 

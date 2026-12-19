@@ -186,6 +186,8 @@ pub struct Sx1262<SPI, NSS, RESET, BUSY, DIO1, CTX = NoFemCtx> {
     image_cal: (u8, u8),
     /// SNR of the last received packet in quarter-dB steps.
     pub last_snr_q4: i8,
+    /// Receive with the front-end LNA bypassed (V4.3 KCT8103L: CTX HIGH in RX).
+    pub lna_bypass: bool,
 }
 
 /// SX126x bandwidth code -> Hz.
@@ -278,6 +280,7 @@ where
             state: RadioState::Sleep,
             image_cal: (0xE1, 0xE9),
             last_snr_q4: 0,
+            lna_bypass: false,
         }
     }
 
@@ -294,8 +297,9 @@ where
     }
 
     fn fem_rx_path(&mut self) {
+        let bypass = self.lna_bypass;
         if let Some(ctx) = self.fem_ctx.as_mut() {
-            let _ = ctx.set_low();
+            let _ = if bypass { ctx.set_high() } else { ctx.set_low() };
         }
     }
 
@@ -554,9 +558,52 @@ where
 
 
         self.write_register(register::RX_GAIN, 0x96)?;
+        self.apply_rx_patch()?;
 
         self.config = config.clone();
         Ok(())
+    }
+
+    /// Undocumented SX1262 receive-sensitivity fix (bit 0 of register 0x08B5),
+    /// recommended by Heltec/Semtech and applied by stock Meshtastic. A full
+    /// calibration clears it, so it is re-applied after every calibration.
+    fn apply_rx_patch(&mut self) -> Result<(), RadioError> {
+        let v = self.read_register(0x08B5)?;
+        self.write_register(0x08B5, v | 0x01)
+    }
+
+    pub fn rx_patch_state(&mut self) -> Result<u8, RadioError> {
+        self.read_register(0x08B5)
+    }
+
+    /// Un-stick the receiver's gain control. The SX126x AGC can latch at a
+    /// wrong gain after strong interference and a standby/RX cycle does not
+    /// clear it; a warm sleep powers the analog front end down and does.
+    /// Same sequence as stock Meshtastic's resetAGC(). Ends in receive.
+    pub fn reset_agc(&mut self) -> Result<(), RadioError> {
+        self.fem_rx_path();
+        self.write_command(&[opcode::SET_STANDBY, 0x00])?;
+        // Warm sleep: configuration is retained.
+        self.write_command(&[opcode::SET_SLEEP, 0x04])?;
+        FreeRtos::delay_ms(2);
+        // A falling edge on NSS wakes the chip.
+        let _ = self.nss.set_low();
+        FreeRtos::delay_ms(1);
+        let _ = self.nss.set_high();
+        self.wait_busy_extended()?;
+        self.write_command(&[opcode::SET_STANDBY, 0x00])?;
+        self.write_command(&[opcode::CALIBRATE, 0x7F])?;
+        FreeRtos::delay_ms(5);
+        self.wait_busy_extended()?;
+        let cal = self.image_cal;
+        self.write_command(&[opcode::CALIBRATE_IMAGE, cal.0, cal.1])?;
+        // Image calibration keeps running after BUSY drops.
+        FreeRtos::delay_ms(50);
+        self.wait_busy_extended()?;
+        self.write_command(&[opcode::SET_DIO2_AS_RF_SWITCH_CTRL, 0x01])?;
+        self.write_register(register::RX_GAIN, 0x96)?;
+        self.apply_rx_patch()?;
+        self.start_rx(0)
     }
 
 

@@ -2,6 +2,30 @@
 
 Snapshot: 2026-12-19. Firmware **v1.3.0**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
 
+## v1.3.1 — receive sensitivity fix (2026-12-19)
+
+Side by side with a stock Meshtastic 2.8.3 Heltec V4, LunarCore read the same
+packet up to 13 dB worse. Cause: two things stock does to the SX1262 that
+LunarCore did not.
+
+- Register 0x08B5 bit 0 (undocumented RX sensitivity patch from Heltec/Semtech).
+  Without it the chip spent ~35% of the time (100% at 868 MHz) in a state with
+  the noise reading ~18 dB higher (-71 instead of -89 dBm). With it: ~1%.
+  Applied in `configure()` and re-applied after every calibration.
+- AGC reset (`Sx1262::reset_agc`: warm sleep + Calibrate 0x7F + image cal),
+  run from the main loop when nothing has been decoded for 60 s, and at least
+  once a day. Same policy as stock `periodicRadioMaintenance()`.
+
+Measured: same LunarCore build on two V4.2 boards (both GC1109) showed the same
+noisy state, so it was firmware, not hardware. After the fix, a 20 min
+side-by-side listen: LunarCore decoded 17 packets from 9 nodes, stock reported
+3 of those and none LunarCore missed; all LunarCore receptions were at the
+quiet noise level. Noise floor at the bench is still high (~-88 dBm with the
+LNA, -112 with the FEM off).
+
+New AT commands: `AT+NOISE`, `AT+FEM`, `AT+LNA=0|1` (LNA bypass, V4.3 FEM
+only), `AT+AGC`, `AT+PATCH`, `AT+IRQ`.
+
 ## v1.3.0 (2026-12-19): real MeshCore, sticky modes, app-driven switching, new UI
 
 **Mode manager.** One radio personality at a time (`Mode` in `src/ui.rs`:
