@@ -77,3 +77,24 @@ bytes), run `probe.py` after RNS exits and read the `TX:` counter from `AT+STATU
   firmware or Reticulum have a release newer than LunarCore was checked against.
 - The old `mtenv/` and `rnsenv/` were built for Python 3.13 and stopped working when
   the system moved to 3.14; `testenv/` replaces them.
+
+## v1.5.1 additions
+
+- `at.py <port> AT+CMD ...` — send AT commands to a given port and print the replies
+  (`probe.py` is fixed to `/dev/ttyACM0` and its own command list).
+- `onair/` — the two-board tests that proved LunarCore against stock firmware. They need
+  `testenv/` and a second board running the stock firmware named:
+  - `mc_stock_setup.py <stock-port>` — put a freshly flashed stock MeshCore companion on
+    the US preset (910.525 MHz, 62.5 kHz, SF7, CR5). Do this before anything transmits:
+    its default is the EU channel. Its first boot formats storage for ~100 s.
+  - `mc_pair.py <lunarcore-port> <stock-port>` — zero-hop adverts, direct messages with
+    acks both ways, a private channel both ways. Nothing goes to the public channel.
+  - `mc_wide.py <port>` — wide companion-command pass on one board; restores what it sets.
+  - `rns_pair.sh <lunarcore-port> <rnode-port>` — Reticulum announces, link, packets with
+    proofs, 3000-byte transfer against a real RNode.
+  - `rns_reconnect.sh <lunarcore-port> <rnode-port> [rounds]` — reconnect after a host
+    vanished with the radio on.
+  - `rnode_rawpair.py <port-a> <port-b> <txpower> <sizes>` — raw KISS frames each way,
+    e.g. `2 100,254,255,400,508` (255 and up exercise split packets).
+  Make sure no earlier test process still holds either port (`pgrep -af rns_`): two
+  readers on one port look exactly like radio failures.
