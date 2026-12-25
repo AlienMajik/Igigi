@@ -14,7 +14,10 @@ const OFFSET_CHANNEL_HASH: usize = 13;
 // bit 4 via_mqtt, bits 5-7 hop_start.
 const FLAG_HOP_LIMIT_MASK: u8 = 0x07;
 const FLAG_WANT_ACK: u8 = 0x08;
+const FLAG_VIA_MQTT: u8 = 0x10;
 const FLAG_HOP_START_SHIFT: u8 = 5;
+const OFFSET_NEXT_HOP: usize = 14;
+const OFFSET_RELAY_NODE: usize = 15;
 
 
 pub fn parse_lora_packet(data: &[u8]) -> Option<MeshPacket> {
@@ -51,6 +54,11 @@ pub fn parse_lora_packet(data: &[u8]) -> Option<MeshPacket> {
         rx_time: 0,
         rx_snr: 0.0,
         rx_rssi: 0,
+        hop_start: flags >> FLAG_HOP_START_SHIFT,
+        via_mqtt: (flags & FLAG_VIA_MQTT) != 0,
+        relay_node: data[OFFSET_RELAY_NODE],
+        next_hop: data[OFFSET_NEXT_HOP],
+        pki_encrypted: false,
         payload: PacketPayload::Encrypted(payload_data),
     })
 }

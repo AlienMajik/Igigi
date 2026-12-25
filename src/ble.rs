@@ -503,6 +503,16 @@ impl BleManager {
         })
     }
 
+    /// FromRadio frames waiting for the phone to read them.
+    pub fn from_radio_queue_len(&self) -> usize {
+        if !self.initialized {
+            return 0;
+        }
+        critical_section::with(|cs| {
+            BLE_STATE.borrow(cs).borrow().as_ref().map_or(0, |s| s.from_radio_queue.len())
+        })
+    }
+
     pub fn clear_from_radio_queue(&self) {
         if !self.initialized {
             return;

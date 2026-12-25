@@ -12,6 +12,9 @@ if ! $ENV/bin/python -c "import meshtastic, RNS, meshcore" 2>/dev/null; then
     echo "-- creating $ENV (meshtastic, rns, meshcore)"
     rm -rf $ENV && python3 -m venv $ENV && $ENV/bin/pip install -q meshtastic rns meshcore || exit 1
 fi
+# The Reticulum config names its port: use a copy pointing at $PORT.
+RNSCFG=$(mktemp -d) && sed "s#^\\( *port = \\).*#\\1$PORT#" rnsconfig/config > $RNSCFG/config
+trap 'rm -rf "$RNSCFG"' EXIT
 fail=0
 check() { # name, expected text, command...
     name=$1; want=$2; shift 2
@@ -29,9 +32,9 @@ PY
 check "Meshtastic CLI connects"        "Owner:"            timeout 90 $ENV/bin/meshtastic --port $PORT --info
 check "Meshtastic CLI sends text"      "Sending text"      timeout 60 $ENV/bin/meshtastic --port $PORT --sendtext "apptest"
 check "radio followed to Meshtastic"   "MESHTASTIC"        mode
-check "MeshCore library connects"      "DEVICE_INFO"       timeout 60 $ENV/bin/python mclibtest.py
+check "MeshCore library connects"      "DEVICE_INFO"       timeout 60 $ENV/bin/python mclibtest.py $PORT
 check "radio followed to MeshCore"     "MESHCORE"          mode
-check "Reticulum brings RNode online"  "online : True"     timeout 90 $ENV/bin/python rnsannounce.py
+check "Reticulum brings RNode online"  "online : True"     timeout 90 $ENV/bin/python rnsannounce.py $RNSCFG
 check "radio followed to Reticulum"    "RETICULUM"         mode
 check "back to Meshtastic, no reset"   "Owner:"            timeout 90 $ENV/bin/meshtastic --port $PORT --info
 check "back to MeshCore, no reset"     "SELF_INFO"         python3 mcprobe.py $PORT

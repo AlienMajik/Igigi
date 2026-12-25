@@ -524,6 +524,10 @@ pub fn encode_data(data: &DataPayload) -> Option<Vec<u8, MAX_LORA_PAYLOAD>> {
     encoder.write_fixed32_field(data_fields::REQUEST_ID, data.request_id);
     encoder.write_fixed32_field(data_fields::REPLY_ID, data.reply_id);
     encoder.write_fixed32_field(data_fields::EMOJI, data.emoji);
+    if let Some(b) = data.bitfield {
+        encoder.write_tag(9, WIRE_TYPE_VARINT);
+        encoder.write_varint(b as u64);
+    }
 
     Some(encoder.finish())
 }
@@ -584,7 +588,8 @@ pub fn decode_data(data: &[u8]) -> Option<DataPayload> {
 
         match field_number {
             data_fields::PORTNUM if wire_type == WIRE_TYPE_VARINT => {
-                result.port = PortNum::from(decoder.read_varint()? as u32);
+                result.port_num = decoder.read_varint()? as u32;
+                result.port = PortNum::from(result.port_num);
             }
             data_fields::PAYLOAD if wire_type == WIRE_TYPE_LENGTH_DELIMITED => {
                 let bytes = decoder.read_bytes()?;
@@ -625,6 +630,9 @@ pub fn decode_data(data: &[u8]) -> Option<DataPayload> {
             data_fields::EMOJI if wire_type == WIRE_TYPE_VARINT => {
                 result.emoji = decoder.read_varint()? as u32;
             }
+            9 if wire_type == WIRE_TYPE_VARINT => {
+                result.bitfield = Some(decoder.read_varint()? as u32);
+            }
             _ => {
                 if !decoder.skip_field(wire_type) {
                     return None;
@@ -632,6 +640,12 @@ pub fn decode_data(data: &[u8]) -> Option<DataPayload> {
             }
         }
     }
+
+    // Firmware 2.5+ mirrors want_response into the bitfield.
+    if let Some(b) = result.bitfield {
+        result.want_response |= b & 0x02 != 0;
+    }
+    result.raw = Vec::from_slice(data).ok()?;
 
     Some(result)
 }
@@ -1453,6 +1467,7 @@ mod tests {
             request_id: 0,
             reply_id: 0,
             emoji: 0,
+            ..Default::default()
         };
 
         let encoded = encode_data(&original).unwrap();

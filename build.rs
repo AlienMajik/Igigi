@@ -23,7 +23,7 @@ fn main() {
         match fs::copy(&source, &dest) {
             Ok(_) => {
                 println!("cargo:warning=✅ SUCCESS: partitions.csv copied to build directory");
-                println!("cargo:warning=✅ 128 KB NVS partition table is now active");
+                println!("cargo:warning=partition table is applied at flash time: espflash flash --partition-table partitions.csv");
             }
             Err(e) => println!("cargo:warning=❌ FAILED to copy partitions.csv: {}", e),
         }

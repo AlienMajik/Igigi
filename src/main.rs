@@ -65,7 +65,7 @@ pub enum DecryptResult {
     },
 }
 
-const FIRMWARE_VERSION: &str = "LunarCore v1.3.1";
+const FIRMWARE_VERSION: &str = "LunarCore v1.4.0";
 const BAUD_RATE: u32 = 115200;
 const RX_BUFFER_SIZE: usize = 512;
 const DEFAULT_FREQUENCY: u32 = 915_000_000;
@@ -522,15 +522,41 @@ enum McLink {
     Ble(u16),
 }
 
-/// The Heltec V4 front-end module adds roughly this much gain after the
-/// SX1262, so the chip is driven lower than the power wanted at the antenna
-/// (MeshCore's own V4 build programs 10 dBm for 22 dBm out).
-const FEM_TX_GAIN_DB: i8 = 11;
-/// Default transmit power at the antenna for Meshtastic mode.
-const MESHTASTIC_TX_DBM: i8 = 22;
+/// Gain of the Heltec V4 front-end amplifier for each SX1262 output level
+/// 0..=21 dBm (stock Meshtastic `LoRaFEMInterface::powerConversion`). The
+/// amplifier compresses near the top, so 21-22 dBm in gives about 28 out.
+const GC1109_TX_GAIN: [i8; 22] = [11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 10, 10, 9, 9, 8, 7];
+const KCT8103L_TX_GAIN: [i8; 22] = [13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 12, 12, 11, 11, 10, 9, 8, 7];
 
+fn fem_gain_table() -> &'static [i8; 22] {
+    if FEM_TYPE.load(Ordering::Relaxed) == 2 {
+        &KCT8103L_TX_GAIN
+    } else {
+        &GC1109_TX_GAIN
+    }
+}
+
+/// SX1262 output level that puts `antenna_dbm` on the antenna, exactly as
+/// stock firmware picks it (asking for more than the amplifier can give
+/// drives it at its 22 dBm maximum).
 fn sx_power_for(antenna_dbm: i8) -> i8 {
-    antenna_dbm.saturating_sub(FEM_TX_GAIN_DB).clamp(-9, 22)
+    let table = fem_gain_table();
+    let mut out = antenna_dbm;
+    for (radio_dbm, &gain) in table.iter().enumerate() {
+        let radio_dbm = radio_dbm as i8;
+        if radio_dbm + gain > antenna_dbm || radio_dbm as usize == table.len() - 1 {
+            out = antenna_dbm - gain;
+            break;
+        }
+    }
+    out.clamp(-9, 22)
+}
+
+/// Approximate power at the antenna for an SX1262 output level.
+fn antenna_power_for(sx_dbm: i8) -> i8 {
+    let table = fem_gain_table();
+    let i = sx_dbm.clamp(0, 21) as usize;
+    sx_dbm + table[i]
 }
 
 const NVS_KEY_MODE: &str = "mode";
@@ -539,8 +565,14 @@ const NVS_KEY_MC_CHANNELS: &str = "mc_chan";
 const NVS_KEY_MC_CONTACTS: &str = "mc_contacts";
 const NVS_KEY_MC_IDENT: &str = "mc_ident";
 const NVS_KEY_MT_OWNER: &str = "mt_owner";
-/// Meshtastic nodes re-announce themselves every three hours.
-const MT_NODEINFO_INTERVAL_MS: u32 = 3 * 60 * 60 * 1000;
+const NVS_KEY_MT_CFG: &str = "mt_cfg";
+const NVS_KEY_MT_NODES: &str = "mt_nodes";
+/// Our device metrics go to the mesh hourly and to an attached app each minute.
+const MT_TELEMETRY_INTERVAL_MS: u32 = 60 * 60 * 1000;
+const MT_APP_TELEMETRY_INTERVAL_MS: u32 = 60 * 1000;
+/// Node list flash writes: soon after something new, rarely otherwise.
+const MT_NODES_SAVE_NEW_MS: u32 = 60 * 1000;
+const MT_NODES_SAVE_ANY_MS: u32 = 60 * 60 * 1000;
 
 /// Recently seen Meshtastic (sender, packet id) pairs: duplicate
 /// suppression for both app delivery and rebroadcast.
@@ -614,13 +646,24 @@ struct LunarCore<SPI, NSS, RESET, BUSY, DIO1, CTX = sx1262::NoFemCtx> {
     air_busy_until: u32,
     mt_seen: MtSeen,
     /// Our own Meshtastic frames (acks, node info) waiting for their slot.
-    mt_out: heapless::Vec<(u32, Vec<u8, 256>), 6>,
+    mt_out: heapless::Vec<(u32, Vec<u8, 256>), 10>,
     mt_next_nodeinfo: u32,
     /// The next node-info broadcast asks neighbours to answer with theirs.
     mt_ask_replies: bool,
     mt_last_ask: Option<u32>,
     mt_seen_config_requests: u32,
-    mt_replay_due: Option<u32>,
+    mt_air: meshtastic::airtime::AirTime,
+    mt_reliable: meshtastic::reliable::Reliable,
+    mt_next_telemetry: u32,
+    mt_next_app_telemetry: Option<u32>,
+    mt_next_position: u32,
+    mt_next_metrics: u32,
+    mt_cfg_save_due: Option<u32>,
+    mt_nodes_saved_at: u32,
+    mt_reboot_at: Option<u32>,
+    /// Packets not sent because transmit is off or the duty limit is hit.
+    mt_tx_blocked: u32,
+    mt_last_key_ask: Option<u32>,
     /// Nodes recently asked for their NodeInfo (number, when).
     mt_asked: [(u32, u32); 8],
     mt_asked_head: usize,
@@ -728,7 +771,17 @@ where
             mt_ask_replies: true,
             mt_last_ask: None,
             mt_seen_config_requests: 0,
-            mt_replay_due: None,
+            mt_air: meshtastic::airtime::AirTime::new(),
+            mt_reliable: meshtastic::reliable::Reliable::new(),
+            mt_next_telemetry: 0,
+            mt_next_app_telemetry: None,
+            mt_next_position: 0,
+            mt_next_metrics: 0,
+            mt_cfg_save_due: None,
+            mt_nodes_saved_at: 0,
+            mt_reboot_at: None,
+            mt_tx_blocked: 0,
+            mt_last_key_ask: None,
             mt_asked: [(0, 0); 8],
             mt_asked_head: 0,
             mt_last_nodeinfo_reply: None,
@@ -747,10 +800,11 @@ where
 
     fn update_battery(&mut self, adc_value: u32) {
         self.battery.update(adc_value);
-        if self.battery.is_critical {
+        // Under 2.5 V there is no cell on the connector at all (USB power).
+        if self.battery.is_critical && self.battery.voltage_mv > 2_500 {
             self.led.set_error();
             log::warn!("Battery critical: {}mV", self.battery.voltage_mv);
-        } else if self.battery.is_low {
+        } else if self.battery.is_low && self.battery.voltage_mv > 2_500 {
             log::info!("Battery low: {}mV ({}%)", self.battery.voltage_mv, self.battery.percentage);
         }
     }
@@ -812,6 +866,7 @@ where
             self.meshcore.clear_outbound();
             self.pending_relay = None;
             self.mt_out.clear();
+            self.mt_reliable.clear();
             self.air_busy_until = 0;
             if mode == Mode::Meshtastic {
                 // Introduce ourselves shortly after joining the mesh, and
@@ -877,16 +932,53 @@ where
         (now.wrapping_sub(self.air_busy_until) as i32) < 0
     }
 
-    /// Queue a received packet for re-transmission after a short jitter.
-    /// The actual TX happens in service_pending_relay() from the main loop,
-    /// so the jitter never blocks serial/BLE/radio servicing (a 20-100 ms
-    /// busy-wait here used to eat host KISS frames on a busy channel).
+    /// Time on air of a frame of `len` bytes with the current tuning.
+    fn airtime_ms(&self, len: usize) -> u32 {
+        let c = &self.radio.config;
+        meshtastic::airtime::lora_airtime_ms(
+            len,
+            c.spreading_factor,
+            sx1262::bandwidth_hz(c.bandwidth).unwrap_or(125_000),
+            c.coding_rate + 4,
+            c.preamble_length,
+        )
+    }
+
+    /// Meshtastic contention slot for the current tuning, ms.
+    fn mt_slot_ms(&self) -> u32 {
+        let c = &self.radio.config;
+        meshtastic::airtime::slot_time_ms(
+            c.spreading_factor,
+            sx1262::bandwidth_hz(c.bandwidth).unwrap_or(125_000),
+        )
+    }
+
+    /// May this node rebroadcast Meshtastic packets? Not when the user
+    /// turned relaying off, nor as CLIENT_MUTE / with rebroadcast NONE.
+    fn mt_may_relay(&self) -> bool {
+        let s = &self.meshtastic.settings;
+        self.repeater_active() && s.role != 1 && s.rebroadcast_mode != 4 && s.tx_enabled
+    }
+
+    /// Queue a frame for rebroadcast after stock's SNR-weighted delay: a
+    /// node that heard the packet weakly (far from the sender) goes first,
+    /// and everyone else cancels when they hear it. Clients always wait
+    /// out the routers' window. The TX happens in service_pending_relay()
+    /// so the wait never blocks the main loop.
+    fn queue_relay(&mut self, frame: Vec<u8, 256>, now: u32) {
+        let snr = self.radio.last_snr_q4 as f32 / 4.0;
+        let delay = meshtastic::airtime::rebroadcast_delay_ms(snr, self.mt_slot_ms(), rng::random_u32());
+        self.pending_relay = Some(frame);
+        self.pending_relay_due = now.wrapping_add(delay);
+    }
+
+    /// Queue a received packet for rebroadcast (managed flooding).
     fn maybe_relay_packet(&mut self, data: &[u8], now: u32) -> bool {
         // Only Meshtastic is rebroadcast here: MeshCore forwards through its
         // own engine (and only when the user enables client-repeat), and
         // Reticulum has a transport layer of its own -- re-airing either
         // just makes real nodes hear duplicates.
-        if !self.repeater_active() {
+        if !self.mt_may_relay() {
             return false;
         }
         // Meshtastic header: to(4) from(4) id(4) flags(1) hash(1) next_hop(1) relay(1)
@@ -896,7 +988,13 @@ where
         let to = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
         let from = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
         let hop_limit = data[12] & 0x07;
+        let me = self.identity.node_id as u8;
         if hop_limit == 0 || from == self.identity.node_id || to == self.identity.node_id {
+            return false;
+        }
+        // A directed packet names its next relay; if that is someone else,
+        // it is not ours to repeat.
+        if data[14] != 0 && data[14] != me {
             return false;
         }
         let mut buf = Vec::<u8, 256>::new();
@@ -905,10 +1003,9 @@ where
         }
         // Managed flooding: one hop used up, and we are the relayer.
         buf[12] = (data[12] & !0x07) | (hop_limit - 1);
-        buf[15] = self.identity.node_id as u8;
-        let jitter = 120 + (rng::random_u32() % 480);
-        self.pending_relay = Some(buf);
-        self.pending_relay_due = now.wrapping_add(jitter);
+        buf[14] = 0;
+        buf[15] = me;
+        self.queue_relay(buf, now);
         true
     }
 
@@ -923,6 +1020,7 @@ where
         }
     }
 
+    #[inline(never)]
     fn service_pending_relay(&mut self, now: u32) {
         if self.pending_relay.is_none()
             || (now.wrapping_sub(self.pending_relay_due) as i32) < 0
@@ -934,19 +1032,14 @@ where
             return;
         }
         let data = self.pending_relay.take().unwrap();
-        self.rx_active = false;
-        if self.radio.transmit(&data).is_ok() {
+        if self.mt_transmit(&data, now) {
             self.relay_count += 1;
-            self.stats.tx_packets += 1;
-            self.rx_active = true;
             self.led.flash(3);
             log::info!("Relayed packet ({} bytes), total relays: {}", data.len(), self.relay_count);
-        } else {
-            let _ = self.radio.start_rx(0);
-            self.rx_active = true;
         }
     }
 
+    #[inline(never)]
     fn process_at_command(&mut self, uart: &SerialIo) {
         let mut cmd_upper = [0u8; 128];
         let len = self.at_buffer.len().min(128);
@@ -1188,6 +1281,82 @@ where
             let _ = uart.write(b" AT+MCINFO - MeshCore identity/status\r\n");
             let _ = uart.write(b" AT+REPEATER - Repeater status\r\n");
             let _ = uart.write(b" AT+REPEATER=n - Enable(1)/disable(0)\r\n");
+            let _ = uart.write(b" AT+MT - Meshtastic radio, clock, counters\r\n");
+            let _ = uart.write(b" AT+NODES - Meshtastic node list\r\n");
+            let _ = uart.write(b" AT+NODESAVE - Write node list to flash now\r\n");
+            let _ = uart.write(b" AT+NODESCLEAR - Forget all nodes\r\n");
+            let _ = uart.write(b"OK\r\n");
+        } else if cmd.starts_with(b"AT+NODESAVE") {
+            self.mt_save_nodes(millis());
+            let _ = uart.write(b"OK\r\n");
+        } else if cmd.starts_with(b"AT+NODESCLEAR") {
+            self.meshtastic.db.clear();
+            self.mt_save_nodes(millis());
+            let _ = uart.write(b"OK\r\n");
+        } else if cmd.starts_with(b"AT+NODES") {
+            use core::fmt::Write;
+            let now = millis();
+            self.meshtastic.tick(now);
+            let mut line: heapless::String<160> = heapless::String::new();
+            let _ = write!(line, "Nodes: {}\r\n", self.meshtastic.db.len());
+            let _ = uart.write(line.as_bytes());
+            for n in self.meshtastic.db.nodes.iter() {
+                line.clear();
+                let age = n.heard_ms.map(|h| now.wrapping_sub(h) / 1000);
+                let _ = write!(line, "!{:08x} ", n.num);
+                match n.hops_away {
+                    meshtastic::nodedb::HOPS_UNKNOWN => { let _ = write!(line, "hops ? "); }
+                    h => { let _ = write!(line, "hops {} ", h); }
+                }
+                let _ = write!(line, "snr {:.1} rssi {} ", n.snr, n.rssi);
+                match age {
+                    Some(a) => { let _ = write!(line, "{}s ago ", a); }
+                    None => { let _ = write!(line, "saved "); }
+                }
+                let _ = write!(
+                    line,
+                    "{}{}{}[{}] {}",
+                    if n.public_key().is_some() { "K" } else { "-" },
+                    if n.position.is_empty() { "-" } else { "P" },
+                    if n.metrics.is_empty() { "-" } else { "T" },
+                    n.short_name(),
+                    n.long_name()
+                );
+                let _ = uart.write(line.as_bytes());
+                let _ = uart.write(b"\r\n");
+            }
+            let _ = uart.write(b"OK\r\n");
+        } else if cmd.starts_with(b"AT+MT") {
+            use core::fmt::Write;
+            let now = millis();
+            self.meshtastic.tick(now);
+            self.refresh_mt_metrics(now);
+            let r = self.meshtastic.settings.radio();
+            let st = &self.meshtastic.settings;
+            let mut line: heapless::String<200> = heapless::String::new();
+            let _ = write!(
+                line,
+                "Region {} preset {} slot {}\r\nFreq {} Hz SF{} BW{} CR4/{}\r\nPower {} dBm (SX1262 {} dBm) hop limit {} tx {}\r\n",
+                st.region().name,
+                st.default_channel_name(),
+                r.slot.wrapping_add(1),
+                r.freq_hz, r.sf, r.bw_hz, r.cr,
+                r.power_dbm, sx_power_for(r.power_dbm), st.hop_limit,
+                if st.tx_enabled { "on" } else { "off" }
+            );
+            let _ = uart.write(line.as_bytes());
+            line.clear();
+            let m = self.meshtastic.metrics;
+            let _ = write!(
+                line,
+                "Clock {} ChUtil {:.1}% AirTx {:.2}%\r\nNodes {} decoded {} sent {} relayed {} blocked {} waiting-ack {}\r\nPKC {}\r\n",
+                self.meshtastic.epoch_now(),
+                m.channel_utilization, m.air_util_tx,
+                self.meshtastic.db.len(), self.meshtastic.rx_count, self.meshtastic.tx_count,
+                self.relay_count, self.mt_tx_blocked, self.mt_reliable.len(),
+                if self.meshtastic.public_key.is_some() { "on" } else { "off" }
+            );
+            let _ = uart.write(line.as_bytes());
             let _ = uart.write(b"OK\r\n");
         } else {
             let _ = uart.write(b"ERROR: Unknown command\r\n");
@@ -1198,6 +1367,7 @@ where
     /// `hello` is the opening signature already received; it is replayed
     /// into the new protocol's parser so no byte of the app's first frame
     /// is lost.
+    #[inline(never)]
     fn begin_serial_session(&mut self, protocol: Protocol, hello: &[u8], uart: &SerialIo) {
         let prev = self.serial_protocol;
         self.reset_protocol();
@@ -1232,6 +1402,7 @@ where
         }
     }
 
+    #[inline(never)]
     fn process_serial_byte(&mut self, byte: u8, uart: &SerialIo) {
         let now = millis();
         // "AT" typed between an app's frames after a pause opens the
@@ -1285,6 +1456,7 @@ where
         self.dispatch_serial_byte(byte, uart);
     }
 
+    #[inline(never)]
     fn dispatch_serial_byte(&mut self, byte: u8, uart: &SerialIo) {
         match self.serial_protocol {
             Protocol::MeshCore => {
@@ -1330,10 +1502,11 @@ where
             c.spreading_factor,
             sx1262::bandwidth_hz(c.bandwidth).unwrap_or(0),
             c.coding_rate + 4,
-            c.tx_power.saturating_add(FEM_TX_GAIN_DB).min(22),
+            antenna_power_for(c.tx_power),
         )
     }
 
+    #[inline(never)]
     fn configure_radio_for_protocol(&mut self, protocol: Protocol) {
         let config = match protocol {
             // MeshCore: whatever the app last configured (default is the
@@ -1354,23 +1527,31 @@ where
                     ldro: false,
                 }
             }
-            // Meshtastic US LongFast: 906.875 MHz, SF11, 250 kHz, CR 4/5, sync 0x2B.
-            // LDRO must MATCH the sender or nothing decodes. RadioLib enables it only
-            // when symbol time >= 16 ms; SF11 @ 250 kHz is 2048/250 = 8.2 ms, so real
-            // Meshtastic runs with LDRO OFF. configure() still auto-enables it if the
-            // symbol time ever does cross the threshold.
-            Protocol::Meshtastic => RadioConfig {
-                frequency: 906_875_000,
-                spreading_factor: 11,
-                bandwidth: 0x05, // 250 kHz (LongFast)
-                coding_rate: 1,  // 4/5
-                tx_power: sx_power_for(MESHTASTIC_TX_DBM),
-                sync_word: 0x2B,
-                preamble_length: 16,
-                crc_enabled: true,
-                implicit_header: false,
-                ldro: false,
-            },
+            // Meshtastic: region, preset and frequency slot from the saved
+            // settings (default US LongFast: 906.875 MHz, SF11, 250 kHz,
+            // CR 4/5), sync word 0x2B, 16-symbol preamble.
+            // LDRO must MATCH the sender or nothing decodes: RadioLib enables it
+            // only when the symbol time is >= 16 ms, and configure() applies
+            // the same rule on top of this `false`.
+            Protocol::Meshtastic => {
+                let r = self.meshtastic.settings.radio();
+                log::info!(
+                    "[MT] radio {} Hz SF{} BW{} CR4/{} {} dBm (slot {})",
+                    r.freq_hz, r.sf, r.bw_hz, r.cr, r.power_dbm, r.slot.wrapping_add(1)
+                );
+                RadioConfig {
+                    frequency: r.freq_hz,
+                    spreading_factor: r.sf,
+                    bandwidth: sx1262::bandwidth_code(r.bw_hz),
+                    coding_rate: r.cr.saturating_sub(4).clamp(1, 4),
+                    tx_power: sx_power_for(r.power_dbm),
+                    sync_word: 0x2B,
+                    preamble_length: 16,
+                    crc_enabled: true,
+                    implicit_header: false,
+                    ldro: false,
+                }
+            }
             Protocol::RNode => {
                 let cfg = self.rnode.config();
                 RadioConfig {
@@ -1417,6 +1598,7 @@ where
         }
     }
 
+    #[inline(never)]
     fn handle_meshcore_frame(&mut self, frame: &Frame, uart: &SerialIo) {
         match frame.command {
             Command::Ping => {
@@ -1505,6 +1687,7 @@ where
         }
     }
 
+    #[inline(never)]
     fn handle_meshtastic_frame(&mut self, frame: &MeshtasticFrame, uart: &SerialIo) {
         // A packet to send (ToRadio.packet, tag 0x0A) or a fresh config
         // request (want_config_id, tag 0x18) means the Meshtastic app is in
@@ -1515,6 +1698,7 @@ where
         {
             self.set_mode(Mode::Meshtastic);
         }
+        self.meshtastic.tick(millis());
         match self.meshtastic.process_toradio(frame) {
             Some(meshtastic::ToRadioResponse::LoRaPacket(tx_data)) => {
                 if tx_data.len() >= 12 {
@@ -1534,7 +1718,37 @@ where
                     }
                     FreeRtos::delay_ms(5);
                 }
-                self.radio_send(&tx_data);
+                let now = millis();
+                let id = if tx_data.len() >= 12 {
+                    u32::from_le_bytes([tx_data[8], tx_data[9], tx_data[10], tx_data[11]])
+                } else {
+                    0
+                };
+                if tx_data.len() >= 16 {
+                    let to = u32::from_le_bytes([tx_data[0], tx_data[1], tx_data[2], tx_data[3]]);
+                    log::info!(
+                        "[MT] app packet {:08x} to !{:08x}: {} bytes, {}",
+                        id, to, tx_data.len() - 16,
+                        if tx_data[13] == 0 && to != 0xFFFF_FFFF { "public-key encrypted" } else { "channel encrypted" }
+                    );
+                }
+                if self.mt_transmit(&tx_data, now) {
+                    if tx_data.len() > 12 && tx_data[12] & 0x08 != 0 {
+                        // want_ack: keep trying until someone hears it.
+                        let wait = meshtastic::airtime::retransmit_ms(
+                            self.airtime_ms(tx_data.len()),
+                            self.mt_slot_ms(),
+                        );
+                        self.mt_reliable.track(id, &tx_data, now, wait);
+                    }
+                } else if id != 0 {
+                    // Not sent (transmit off / duty limit / radio fault):
+                    // tell the app instead of leaving the message "sending".
+                    let reason = if !self.meshtastic.settings.tx_enabled { 4 } else { 9 };
+                    if let Some(nak) = self.meshtastic.encode_app_nak(id, reason) {
+                        self.send_meshtastic_response(&nak, uart);
+                    }
+                }
             }
             Some(meshtastic::ToRadioResponse::FromRadio(response)) => {
                 self.send_meshtastic_response(&response, uart);
@@ -1567,6 +1781,7 @@ where
 
     /// One command frame from the MeshCore app (BLE or USB). Replies are
     /// queued inside the MeshCore engine and delivered by service_meshcore().
+    #[inline(never)]
     fn handle_companion_cmd(&mut self, frame: &[u8]) {
         let now = millis();
         // Connecting, or asking for something to go on air, means the
@@ -1584,6 +1799,7 @@ where
 
     /// Everything the MeshCore engine needs from the main loop: transmit
     /// what is due, hand frames to the app, persist changed settings.
+    #[inline(never)]
     fn service_meshcore(&mut self, now: u32, serial: &SerialIo) {
         if self.mode == Mode::MeshCore && !self.air_is_busy(now) {
             if let Some(raw) = self.meshcore.poll_tx(now) {
@@ -1721,6 +1937,7 @@ where
         }
     }
 
+    #[inline(never)]
     fn handle_rnode_frame(&mut self, frame: &KissFrame, uart: &SerialIo) {
         if let Some(response) = self.rnode.process_frame(frame) {
             let encoded = response.encode();
@@ -1774,6 +1991,7 @@ where
 
     /// Deliver a received LoRa frame according to the mode the radio is in.
     /// Returns true if the frame may also be rebroadcast.
+    #[inline(never)]
     fn route_rx_packet(&mut self, data: &[u8], rssi: i16, snr: i8, uart: &SerialIo) -> bool {
         // Output for the serial app goes to the stream its session is on.
         if self.serial_protocol != Protocol::Unknown {
@@ -1793,12 +2011,18 @@ where
                 false
             }
             Mode::Meshtastic => {
-                if data.len() >= 12 {
+                let now = millis();
+                self.meshtastic.tick(now);
+                let airtime = self.airtime_ms(data.len());
+                self.mt_air.add_rx(now, airtime);
+                if data.len() >= 16 {
                     let from = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
                     let id = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
                     if from == self.identity.node_id {
                         // A neighbour rebroadcasting our own packet: that is
-                        // the mesh's implicit acknowledgement. Tell the app.
+                        // the mesh's implicit acknowledgement. Stop resending
+                        // and tell the app.
+                        self.mt_reliable.acked(id);
                         if id != self.mt_last_implicit_ack {
                             self.mt_last_implicit_ack = id;
                             if let Some(ack) = self.meshtastic.encode_app_ack(id) {
@@ -1813,82 +2037,196 @@ where
                         return false;
                     }
                 }
-                match self.meshtastic.process_lora_packet(data, rssi as i32, snr as f32) {
-                    Some(packet) => {
-                        let for_us = packet.to == self.identity.node_id;
-                        let now = millis();
-                        if for_us && packet.want_ack {
-                            // Direct message to this node: acknowledge it so
-                            // the sender sees it delivered.
-                            if let Some(ack) =
-                                self.meshtastic.create_ack(packet.from, packet.id, packet.channel)
-                            {
-                                self.mt_queue(ack, now.wrapping_add(150));
+                // Quarter-dB SNR, as stock reports it.
+                let snr_db = self.radio.last_snr_q4 as f32 / 4.0;
+                let mut packet = match self.meshtastic.process_lora_packet(data, rssi as i32, snr_db) {
+                    Some(p) => p,
+                    None => {
+                        log::warn!("[MT] LoRa packet dropped (parse failed)");
+                        return true;
+                    }
+                };
+                if self.meshtastic.is_ignored(packet.from) {
+                    return false;
+                }
+                let me = self.identity.node_id;
+                let for_us = packet.to == me;
+                let decoded = match packet.payload {
+                    meshtastic::PacketPayload::Decoded(ref d) => Some(d.clone()),
+                    _ => None,
+                };
+                let mut relay_raw = !for_us;
+
+                if for_us && packet.want_ack {
+                    let reply = if decoded.is_some() {
+                        // Direct message to this node: acknowledge it so
+                        // the sender sees it delivered.
+                        self.meshtastic.create_ack(packet.from, packet.id, packet.channel)
+                    } else if packet.channel == 0 {
+                        // Public-key encrypted and we lack the sender's key
+                        // (or hold a stale one): say so, and exchange node
+                        // info right away so the next message gets through.
+                        if self.mt_last_key_ask.map_or(true, |t| now.wrapping_sub(t) > 60_000) {
+                            self.mt_last_key_ask = Some(now);
+                            if let Some(info) = self.meshtastic.create_node_info_to(packet.from, 0, true) {
+                                self.mt_queue(info, now.wrapping_add(900));
+                                log::info!("[MT] cannot decrypt DM from !{:08x}: asking for its key", packet.from);
                             }
                         }
-                        // A node we have no name for: ask it directly, as
-                        // stock firmware does, so the app can show who it is.
-                        if !self.meshtastic.knows_node(packet.from)
-                            && packet.from != 0
-                            && !self.mt_asked.iter().any(|&(n, t)| {
-                                n == packet.from && now.wrapping_sub(t) < 600_000
-                            })
-                            && self.mt_out.len() < 3
-                        {
-                            self.mt_asked[self.mt_asked_head] = (packet.from, now);
-                            self.mt_asked_head = (self.mt_asked_head + 1) % self.mt_asked.len();
-                            if let Some(info) =
-                                self.meshtastic.create_node_info_to(packet.from, 0, true)
-                            {
-                                let jitter = 1500 + (rng::random_u32() % 3000);
-                                self.mt_queue(info, now.wrapping_add(jitter));
-                                log::info!("[MT] asking !{:08x} for its node info", packet.from);
+                        self.meshtastic.create_data_packet(
+                            packet.from,
+                            meshtastic::PortNum::Routing,
+                            &[0x18, 35],
+                            packet.id,
+                            false,
+                            0,
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(r) = reply {
+                        self.mt_queue(r, now.wrapping_add(150));
+                    }
+                }
+
+                // A node we have no name for: ask it directly, as stock
+                // firmware does, so the app can show who it is.
+                if (decoded.is_some() || for_us)
+                    && !self.meshtastic.knows_node(packet.from)
+                    && packet.from != 0
+                    && !self.mt_asked.iter().any(|&(n, t)| {
+                        n == packet.from && now.wrapping_sub(t) < 600_000
+                    })
+                    && self.mt_out.len() < 4
+                    && self.mt_air.channel_utilization(now) < 25.0
+                {
+                    self.mt_asked[self.mt_asked_head] = (packet.from, now);
+                    self.mt_asked_head = (self.mt_asked_head + 1) % self.mt_asked.len();
+                    // Stock gives up beyond hop_limit + 2 and otherwise asks
+                    // with the default hop limit, which cannot reach a node
+                    // four or five hops out. Ask with as many hops as the
+                    // node's own packet needed to get here.
+                    let cfg_hops = self.meshtastic.settings.hop_limit.clamp(1, 7);
+                    let hops = meshtastic::hops_away(&packet);
+                    let reachable = hops.map_or(true, |h| h <= cfg_hops + 2);
+                    let ask = if reachable {
+                        self.meshtastic.create_node_info_to(packet.from, 0, true)
+                    } else {
+                        None
+                    };
+                    if let Some(mut info) = ask {
+                        if let Some(h) = hops.filter(|&h| h > cfg_hops) {
+                            if info.len() > 12 {
+                                let h = h.min(7);
+                                info[12] = (info[12] & 0x18) | h | (h << 5);
                             }
                         }
-                        if let meshtastic::PacketPayload::Decoded(ref d) = packet.payload {
-                            if d.port == meshtastic::PortNum::NodeInfo
-                                && d.want_response
+                        let jitter = 1500 + (rng::random_u32() % 3000);
+                        self.mt_queue(info, now.wrapping_add(jitter));
+                        log::info!("[MT] asking !{:08x} for its node info", packet.from);
+                    }
+                }
+
+                if let Some(ref d) = decoded {
+                    use meshtastic::PortNum;
+                    match d.port {
+                        PortNum::Routing if for_us && d.request_id != 0 => {
+                            // The destination's answer (ACK or error) to
+                            // one of our packets: no more retries.
+                            self.mt_reliable.acked(d.request_id);
+                        }
+                        PortNum::NodeInfo
+                            if d.want_response
                                 && (for_us
                                     || self
                                         .mt_last_nodeinfo_reply
-                                        .map_or(true, |t| now.wrapping_sub(t) > 300_000))
+                                        .map_or(true, |t| now.wrapping_sub(t) > 300_000)) =>
+                        {
+                            self.mt_last_nodeinfo_reply = Some(now);
+                            if let Some(info) =
+                                self.meshtastic.create_node_info_to(packet.from, packet.id, false)
                             {
-                                self.mt_last_nodeinfo_reply = Some(now);
-                                if let Some(info) =
-                                    self.meshtastic.create_node_info_to(packet.from, packet.id, false)
-                                {
-                                    let jitter = 400 + (rng::random_u32() % 1500);
-                                    self.mt_queue(info, now.wrapping_add(jitter));
+                                let jitter = 400 + (rng::random_u32() % 1500);
+                                self.mt_queue(info, now.wrapping_add(jitter));
+                            }
+                        }
+                        PortNum::Position if for_us && d.want_response => {
+                            if let Some(p) =
+                                self.meshtastic.create_own_position_packet(packet.from, packet.id)
+                            {
+                                self.mt_queue(p, now.wrapping_add(400));
+                            }
+                        }
+                        PortNum::Telemetry if for_us && d.want_response => {
+                            self.refresh_mt_metrics(now);
+                            if let Some(t) =
+                                self.meshtastic.create_telemetry_packet(packet.from, packet.id)
+                            {
+                                self.mt_queue(t, now.wrapping_add(400));
+                            }
+                        }
+                        PortNum::Traceroute => {
+                            // Every node on the path records itself and the
+                            // SNR it heard, in both directions.
+                            if for_us && d.request_id == 0 {
+                                if let Some(r) = self.meshtastic.create_traceroute_reply(&packet) {
+                                    self.mt_queue(r, now.wrapping_add(300));
+                                    log::info!("[MT] traceroute from !{:08x} answered", packet.from);
                                 }
                             }
-                            if d.port == meshtastic::PortNum::TextMessage {
-                                use core::fmt::Write;
-                                self.last_msg.from.clear();
-                                let _ = write!(self.last_msg.from, "!{:08x}", packet.from);
-                                self.last_msg.text.clear();
-                                if let Ok(t) = core::str::from_utf8(&d.payload) {
-                                    for c in t.chars() {
-                                        if self.last_msg.text.push(c).is_err() {
-                                            break;
+                            if let Some(route) = self.meshtastic.alter_traceroute(&packet) {
+                                if let Some(altered) = self.meshtastic.with_payload(&packet, &route) {
+                                    packet = altered;
+                                    if !for_us {
+                                        relay_raw = false;
+                                        let my_turn = data[14] == 0 || data[14] == me as u8;
+                                        if self.mt_may_relay() && my_turn && self.pending_relay.is_none() {
+                                            if let Some(frame) = self.meshtastic.encode_for_relay(&packet) {
+                                                self.queue_relay(frame, now);
+                                            }
                                         }
                                     }
                                 }
-                                self.last_msg.count = self.last_msg.count.wrapping_add(1);
                             }
                         }
-                        match meshtastic::encode_fromradio_packet(&packet) {
-                            Some(from_radio) => self.deliver_fromradio(&from_radio, uart),
-                            None => log::warn!("[MT] decoded but FromRadio encode failed"),
+                        PortNum::TextMessage => {
+                            use core::fmt::Write;
+                            self.last_msg.from.clear();
+                            let name = self
+                                .meshtastic
+                                .db
+                                .get(packet.from)
+                                .map(|n| n.long_name())
+                                .unwrap_or("");
+                            if name.is_empty() {
+                                let _ = write!(self.last_msg.from, "!{:08x}", packet.from);
+                            } else {
+                                for c in name.chars() {
+                                    if self.last_msg.from.push(c).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            self.last_msg.text.clear();
+                            if let Ok(t) = core::str::from_utf8(&d.payload) {
+                                for c in t.chars() {
+                                    if self.last_msg.text.push(c).is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            self.last_msg.count = self.last_msg.count.wrapping_add(1);
                         }
-                        // Packets addressed to us end here; everything else
-                        // may be rebroadcast.
-                        !for_us
-                    }
-                    None => {
-                        log::warn!("[MT] LoRa packet dropped (parse/decrypt failed)");
-                        true
+                        _ => {}
                     }
                 }
+                match meshtastic::encode_fromradio_packet(&packet) {
+                    Some(from_radio) => self.deliver_fromradio(&from_radio, uart),
+                    None => log::warn!("[MT] decoded but FromRadio encode failed"),
+                }
+                // Packets addressed to us end here; everything else may be
+                // rebroadcast.
+                relay_raw
             }
             Mode::Reticulum => {
                 // Packet first as CMD_DATA, then RSSI/SNR as their own stat frames --
@@ -1936,46 +2274,185 @@ where
         let _ = self.mt_out.push((due, pkt));
     }
 
-    /// Meshtastic housekeeping: send queued acks/replies when the channel is
-    /// clear, announce ourselves periodically, save a changed owner name.
-    fn service_meshtastic(&mut self, now: u32, uart: &SerialIo) {
-        // An app just connected: hand it the nodes heard so far, and (at
-        // most every five minutes) ask the neighbourhood to identify itself
-        // so the node list fills while the user is looking at it.
-        if self.meshtastic.config_requests != self.mt_seen_config_requests {
-            self.mt_seen_config_requests = self.meshtastic.config_requests;
-            self.mt_replay_due = Some(now.wrapping_add(2_500));
-            if self.mt_last_ask.map_or(true, |t| now.wrapping_sub(t) > 300_000) {
-                self.mt_ask_replies = true;
-                self.mt_next_nodeinfo = now.wrapping_add(3_000);
+    /// Transmit a Meshtastic frame, honouring "transmit enabled" and the
+    /// region's duty-cycle limit, and account for the airtime.
+    fn mt_transmit(&mut self, data: &[u8], now: u32) -> bool {
+        let (tx_enabled, duty, override_duty) = {
+            let s = &self.meshtastic.settings;
+            (s.tx_enabled, s.region().duty, s.override_duty_cycle)
+        };
+        if self.mode == Mode::Meshtastic {
+            if !tx_enabled {
+                self.mt_tx_blocked += 1;
+                return false;
+            }
+            if duty < 100 && !override_duty && self.mt_air.air_util_tx(now) >= duty as f32 {
+                self.mt_tx_blocked += 1;
+                log::warn!("[MT] duty-cycle limit reached, not transmitting");
+                return false;
             }
         }
-        if let Some(due) = self.mt_replay_due {
+        let airtime = self.airtime_ms(data.len());
+        let ok = self.radio_send(data);
+        if ok {
+            self.mt_air.add_tx(now, airtime);
+        }
+        ok
+    }
+
+    /// Refresh this node's own device metrics.
+    fn refresh_mt_metrics(&mut self, now: u32) {
+        let cu = self.mt_air.channel_utilization(now);
+        let tx = self.mt_air.air_util_tx(now);
+        // No cell on the JST connector reads well under a volt: report
+        // "powered" (101) the way stock does.
+        let has_battery = self.battery.voltage_mv > 2_500;
+        let m = &mut self.meshtastic.metrics;
+        m.channel_utilization = cu;
+        m.air_util_tx = tx;
+        m.uptime_secs = now / 1000;
+        m.battery_level = if has_battery { self.battery.percentage.min(100) } else { 101 };
+        m.voltage = if has_battery { self.battery.voltage_mv as f32 / 1000.0 } else { 0.0 };
+    }
+
+    #[inline(never)]
+    fn mt_save_nodes(&mut self, now: u32) {
+        let blob = self.meshtastic.nodedb_blob();
+        if nvs::set_bulk_blob(NVS_KEY_MT_NODES, &blob) {
+            log::info!("[MT] node list saved ({} nodes, {} bytes)", self.meshtastic.db.len(), blob.len());
+        } else {
+            log::warn!("[MT] node list save failed ({} bytes)", blob.len());
+        }
+        self.meshtastic.db.dirty = false;
+        self.meshtastic.db.dirty_new = false;
+        self.mt_nodes_saved_at = now;
+    }
+
+    /// Room for more FromRadio frames on the link to the app?
+    fn mt_link_has_room(&self) -> bool {
+        !self.ble.has_meshtastic_client() || self.ble.from_radio_queue_len() < 24
+    }
+
+    fn mt_app_attached(&self) -> bool {
+        self.serial_protocol == Protocol::Meshtastic || self.ble.has_meshtastic_client()
+    }
+
+    /// Meshtastic housekeeping: settings and node-list persistence, the
+    /// paced config download, periodic node info / telemetry / position,
+    /// retransmissions, and sending queued frames when the channel is clear.
+    #[inline(never)]
+    fn service_meshtastic(&mut self, now: u32, uart: &SerialIo) {
+        self.meshtastic.tick(now);
+
+        // --- consequences of what the app changed ---
+        if self.meshtastic.radio_dirty {
+            self.meshtastic.radio_dirty = false;
+            if self.mode == Mode::Meshtastic {
+                self.apply_radio_config();
+                self.mt_next_nodeinfo = now.wrapping_add(5_000);
+                self.mt_ask_replies = true;
+            }
+        }
+        if self.meshtastic.settings.dirty {
+            self.meshtastic.settings.dirty = false;
+            // Apps send settings in bursts: save once they stop.
+            self.mt_cfg_save_due = Some(now.wrapping_add(1_500));
+        }
+        if let Some(due) = self.mt_cfg_save_due {
             if (now.wrapping_sub(due) as i32) >= 0 {
-                if !self.meshtastic.replay_pending() {
-                    self.mt_replay_due = None;
-                } else if !self.meshtastic.has_pending_responses() {
-                    match self.meshtastic.next_replay() {
-                        Some(fr) => {
-                            self.deliver_fromradio(&fr, uart);
-                            self.mt_replay_due = Some(now.wrapping_add(150));
-                        }
-                        None => self.mt_replay_due = None,
-                    }
-                }
+                self.mt_cfg_save_due = None;
+                nvs::set_blob(NVS_KEY_MT_CFG, &self.meshtastic.settings.to_blob());
+                log::info!("[MT] settings saved");
             }
         }
         if self.meshtastic.owner_dirty {
             self.meshtastic.owner_dirty = false;
             nvs::set_blob(NVS_KEY_MT_OWNER, &self.meshtastic.owner_blob());
-            // Let the mesh know the new name.
+            self.meshtastic.announce_user = true;
+        }
+        if self.meshtastic.announce_user {
+            // Let the mesh know the new name / role.
+            self.meshtastic.announce_user = false;
             self.mt_next_nodeinfo = now.wrapping_add(3_000);
         }
+        if self.meshtastic.announce_position {
+            self.meshtastic.announce_position = false;
+            self.mt_next_position = now.wrapping_add(4_000);
+        }
+        if let Some(secs) = self.meshtastic.reboot_in_secs.take() {
+            self.mt_reboot_at = Some(now.wrapping_add(secs.saturating_mul(1000)));
+        }
+        if let Some(at) = self.mt_reboot_at {
+            if (now.wrapping_sub(at) as i32) >= 0 {
+                log::info!("[MT] reboot requested by the app");
+                nvs::set_blob(NVS_KEY_MT_CFG, &self.meshtastic.settings.to_blob());
+                self.mt_save_nodes(now);
+                FreeRtos::delay_ms(200);
+                unsafe { esp_idf_sys::esp_restart() };
+            }
+        }
+
+        // --- node list to flash: soon after something new, hourly otherwise ---
+        let since_save = now.wrapping_sub(self.mt_nodes_saved_at);
+        if (self.meshtastic.db.dirty_new && since_save > MT_NODES_SAVE_NEW_MS)
+            || (self.meshtastic.db.dirty && since_save > MT_NODES_SAVE_ANY_MS)
+        {
+            if !self.air_is_busy(now) {
+                self.mt_save_nodes(now);
+            }
+        }
+
+        if now.wrapping_sub(self.mt_next_metrics) >= 5_000 {
+            self.mt_next_metrics = now;
+            self.refresh_mt_metrics(now);
+        }
+
+        // --- an app just connected ---
+        if self.meshtastic.config_requests != self.mt_seen_config_requests {
+            self.mt_seen_config_requests = self.meshtastic.config_requests;
+            self.mt_next_app_telemetry = Some(now.wrapping_add(4_000));
+            // At most every five minutes, ask the neighbourhood to identify
+            // itself so the node list fills while the user is looking at it.
+            if self.mt_last_ask.map_or(true, |t| now.wrapping_sub(t) > 300_000) {
+                self.mt_ask_replies = true;
+                self.mt_next_nodeinfo = now.wrapping_add(3_000);
+            }
+        }
+        // The node list part of the config download, a few frames at a
+        // time so a Bluetooth link is never overrun.
+        if self.meshtastic.dump_pending() && !self.meshtastic.has_pending_responses() {
+            let mut n = 0;
+            while n < 8 && self.mt_link_has_room() {
+                match self.meshtastic.poll_dump() {
+                    Some(fr) => self.deliver_fromradio(&fr, uart),
+                    None => break,
+                }
+                n += 1;
+            }
+        }
+        // Our own battery / channel figures for the app.
+        if let Some(due) = self.mt_next_app_telemetry {
+            if (now.wrapping_sub(due) as i32) >= 0 {
+                if self.mt_app_attached() && !self.meshtastic.dump_pending() {
+                    self.refresh_mt_metrics(now);
+                    if let Some(fr) = self.meshtastic.own_telemetry_fromradio() {
+                        self.deliver_fromradio(&fr, uart);
+                    }
+                    self.mt_next_app_telemetry = Some(now.wrapping_add(MT_APP_TELEMETRY_INTERVAL_MS));
+                } else if !self.mt_app_attached() {
+                    self.mt_next_app_telemetry = None;
+                }
+            }
+        }
+
         if self.mode != Mode::Meshtastic {
             return;
         }
+
+        // --- periodic broadcasts ---
         if (now.wrapping_sub(self.mt_next_nodeinfo) as i32) >= 0 {
-            self.mt_next_nodeinfo = now.wrapping_add(MT_NODEINFO_INTERVAL_MS);
+            let every = self.meshtastic.settings.node_info_secs.clamp(3600, 86_400) * 1000;
+            self.mt_next_nodeinfo = now.wrapping_add(every);
             let ask = core::mem::replace(&mut self.mt_ask_replies, false);
             if ask {
                 self.mt_last_ask = Some(now);
@@ -1985,16 +2462,63 @@ where
                 log::info!("[MT] node info broadcast queued (ask replies: {})", ask);
             }
         }
+        // Routine broadcasts wait for a quiet channel (stock: under 25 %).
+        let polite = self.mt_air.channel_utilization(now) < 25.0;
+        if (now.wrapping_sub(self.mt_next_telemetry) as i32) >= 0 && !polite {
+            self.mt_next_telemetry = now.wrapping_add(60_000);
+        }
+        if (now.wrapping_sub(self.mt_next_telemetry) as i32) >= 0 {
+            self.mt_next_telemetry = now.wrapping_add(MT_TELEMETRY_INTERVAL_MS);
+            self.refresh_mt_metrics(now);
+            if let Some(t) = self.meshtastic.create_telemetry_packet(0xFFFF_FFFF, 0) {
+                self.mt_queue(t, now);
+                log::info!("[MT] device telemetry broadcast queued");
+            }
+        }
+        if (now.wrapping_sub(self.mt_next_position) as i32) >= 0 {
+            let every = self.meshtastic.settings.position_secs.clamp(900, 86_400) * 1000;
+            self.mt_next_position = now.wrapping_add(every);
+            // Only a fixed position is ours to repeat; a phone's position
+            // is broadcast by the app itself.
+            if self.meshtastic.settings.fixed_position {
+                if let Some(p) = self.meshtastic.create_position_packet() {
+                    self.mt_queue(p, now);
+                    log::info!("[MT] position broadcast queued");
+                }
+            }
+        }
+
         if self.air_is_busy(now) {
             return;
         }
+
+        // --- retransmit what nobody acknowledged ---
+        let wait = meshtastic::airtime::retransmit_ms(self.airtime_ms(60), self.mt_slot_ms());
+        match self.mt_reliable.due(now, wait) {
+            Some(meshtastic::reliable::Due::Resend(frame)) => {
+                log::info!("[MT] no ack yet, sending again ({} bytes)", frame.len());
+                if self.mt_transmit(&frame, now) {
+                    self.led.flash(1);
+                }
+                return;
+            }
+            Some(meshtastic::reliable::Due::GiveUp(id)) => {
+                log::info!("[MT] packet {:08x} was never acknowledged", id);
+                // Routing.Error MAX_RETRANSMIT
+                if let Some(nak) = self.meshtastic.encode_app_nak(id, 5) {
+                    self.deliver_fromradio(&nak, uart);
+                }
+            }
+            None => {}
+        }
+
         if let Some(i) = self
             .mt_out
             .iter()
             .position(|(due, _)| (now.wrapping_sub(*due) as i32) >= 0)
         {
             let (_, pkt) = self.mt_out.swap_remove(i);
-            if self.radio_send(&pkt) {
+            if self.mt_transmit(&pkt, now) {
                 self.led.flash(1);
             }
         }
@@ -2020,6 +2544,7 @@ where
     }
 
     /// Mode-specific facts for the OLED "Mesh" page.
+    #[inline(never)]
     fn mesh_lines(&self) -> [heapless::String<21>; 4] {
         use core::fmt::Write;
         let mut l: [heapless::String<21>; 4] = Default::default();
@@ -2038,7 +2563,14 @@ where
                 );
             }
             Mode::Meshtastic => {
-                let _ = write!(l[0], "LongFast US  Nodes {}", self.meshtastic.nodes.len());
+                let st = &self.meshtastic.settings;
+                let _ = write!(
+                    l[0],
+                    "{} {} N{}",
+                    st.default_channel_name(),
+                    st.region().name,
+                    self.meshtastic.db.len()
+                );
                 let _ = write!(l[1], "Decoded {}", self.meshtastic.rx_count);
                 let _ = write!(l[2], "Sent {}", self.meshtastic.tx_count);
                 let _ = write!(
@@ -2488,7 +3020,25 @@ fn run_lunarcore() -> ! {
         if let Some(b) = nvs::get_blob(NVS_KEY_MT_OWNER) {
             lunarcore.meshtastic.load_owner(&b);
         }
-        lunarcore.mt_next_nodeinfo = millis().wrapping_add(25_000);
+        if let Some(b) = nvs::get_blob(NVS_KEY_MT_CFG) {
+            lunarcore.meshtastic.load_settings(&b);
+        }
+        if !nvs::bulk_available() {
+            log::warn!("[INIT] no 'mtnodes' partition: the node list will not survive reboots (flash with --partition-table partitions.csv)");
+        }
+        if let Some(b) = nvs::get_bulk_blob(NVS_KEY_MT_NODES) {
+            lunarcore.meshtastic.load_nodedb(&b);
+            log::info!("[INIT] Meshtastic node list restored: {} nodes", lunarcore.meshtastic.db.len());
+        }
+        // Curve25519 key pair for public-key direct messages.
+        let private = lunarcore.identity.private_key;
+        lunarcore.meshtastic.set_private_key(private);
+        let t = millis();
+        lunarcore.mt_next_nodeinfo = t.wrapping_add(25_000);
+        // First telemetry / position a few minutes in, then on schedule.
+        lunarcore.mt_next_telemetry = t.wrapping_add(5 * 60 * 1000 + (rng::random_u32() % 60_000));
+        lunarcore.mt_next_position = t.wrapping_add(2 * 60 * 1000 + (rng::random_u32() % 60_000));
+        lunarcore.mt_nodes_saved_at = t;
     }
     lunarcore.repeater_enabled = load_repeater_setting();
     log::info!("[INIT] LunarCore OK (repeater: {})", if lunarcore.repeater_enabled { "ON" } else { "OFF" });

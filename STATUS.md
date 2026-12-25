@@ -1,6 +1,65 @@
 # LunarCore — Working State & TODO
 
-Snapshot: 2026-12-19. Firmware **v1.3.0**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
+Snapshot: 2026-12-24. Firmware **v1.4.0**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
+
+## v1.4.0 — Meshtastic overhaul (2026-12-24)
+
+Why the node list stayed nearly empty: only nodes that had sent a NodeInfo
+were kept (23 packets received, 0 nodes shown), the list lived in RAM, hop
+counts and last-heard were never passed to the app, and transmit power was
+about 6 dB under stock so far nodes never heard our name requests.
+
+- **Node database** (`meshtastic/nodedb.rs`): every decoded sender gets an
+  entry (120 max) with SNR, RSSI, hops away, last heard, position, telemetry,
+  public key, favourite/ignored. Saved to a second NVS partition `mtnodes`
+  (soon after a new node, hourly otherwise, on app-requested reboot).
+- **Settings from the app** (`meshtastic/settings.rs`): region (18 regions),
+  modem preset or custom SF/BW/CR, frequency slot (same hash as stock), hop
+  limit, TX power, TX enable, role, rebroadcast mode, 8 channels with their
+  keys, fixed position, broadcast intervals. Radio retunes on change; saved in
+  NVS `mt_cfg`. Admin messages: get/set config, channels, owner, favourite,
+  ignore, remove node, node DB reset, fixed position, set time, reboot.
+- **Public-key direct messages** (`meshtastic/pkc.rs`): X25519 + AES-256-CCM
+  as stock 2.5+. Our public key is in NodeInfo.
+- **TX power as stock**: FEM gain table from `LoRaFEMInterface`; US default
+  drives the SX1262 at 22 dBm (~28 dBm at the antenna) instead of 11 dBm.
+- **Mesh behaviour as stock**: SNR-weighted rebroadcast delay after the
+  router window (was fixed 120-600 ms, pre-empting routers); relay_node /
+  next_hop bytes; traceroute (answer, and add ourselves when relaying);
+  position and telemetry request answers; device telemetry to app (1 min)
+  and mesh (1 h); fixed-position broadcast; 3-attempt retransmission of
+  want_ack packets with a failure report to the app; duty-cycle limit in
+  duty-limited regions; channel utilisation and air-time figures.
+- One step past stock: a name request to a node 4-5 hops out is sent with
+  enough hops to reach it (stock uses the default 3 and the request dies).
+- Main task stack 64 -> 96 KB (the larger handlers overflowed it at boot).
+- New AT commands: `AT+MT`, `AT+NODES`, `AT+NODESAVE`, `AT+NODESCLEAR`.
+- **Flash with `--partition-table partitions.csv`** (adds `mtnodes`; nvs and
+  app stay at espflash's default offsets, so identity and settings survive).
+- `tools/apptest.sh` now honours its port argument in every check.
+
+Verified on the board: host tests 148 + 21 pass; `tools/apptest.sh` ALL PASS
+(MeshCore and Reticulum unaffected); official Meshtastic CLI shows nodes with
+hops/SNR/position; node list survives reboot and reflash; `--set
+lora.hop_limit`, `--ch-add`, `--ch-del` round-trip.
+
+Verified on air against stock Meshtastic 2.7.26 on the second V4 (wiped and
+reinstalled the same day): public-key DMs both ways with ACK (stock log:
+"PKI Decryption worked"), key still usable after a LunarCore reboot,
+traceroute both ways with SNR, stock reading LunarCore's device telemetry,
+and the PKI_UNKNOWN_PUBKEY answer plus key request when the key is missing.
+
+Found during that test and fixed:
+- The app's "delivered" notice for an implicit ack had an empty Routing
+  payload; the Python client crashes on that. Now `error_reason: NONE`.
+- Stock 2.7 rejects channel-encrypted DMs ("Rejecting legacy DM", NAK
+  NO_CHANNEL) and answers NodeInfo requests only once per 5 minutes, so a
+  lost key costs minutes. New nodes/keys are now saved within 60 s, and an
+  undecryptable DM triggers an immediate NodeInfo exchange.
+
+**Not verified:** retransmission give-up reporting, the duty-cycle limit,
+radiated power (needs distance or an instrument; at inches apart the
+receiver saturates), and the phone app over Bluetooth with this version.
 
 ## v1.3.1 — receive sensitivity fix (2026-12-19)
 
@@ -350,7 +409,7 @@ testing): `Meshcore firmware/` (v1.16.0 heltec_v4 — flashable on the V4),
 ```bash
 . ~/export-esp.sh
 cargo build --release --bin lunarcore
-espflash flash --after watchdog-reset target/xtensa-esp32s3-espidf/release/lunarcore
+espflash flash --partition-table partitions.csv --after watchdog-reset target/xtensa-esp32s3-espidf/release/lunarcore
 ```
 - Always reset with `--after watchdog-reset` (plain RTS reset drops this board into USB download mode).
 - `espflash reset` / `espflash monitor` need an explicit `--port /dev/ttyACM0`, else they

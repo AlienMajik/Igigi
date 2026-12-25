@@ -86,7 +86,7 @@ esptool.py --chip esp32s3 -p /dev/ttyACM0 write_flash 0x0 lunarcore-esp32s3-v1.2
 espup install
 . ~/export-esp.sh
 cargo build --release
-espflash flash --after watchdog-reset target/xtensa-esp32s3-espidf/release/lunarcore
+espflash flash --partition-table partitions.csv --after watchdog-reset target/xtensa-esp32s3-espidf/release/lunarcore
 ```
 
 Use `--after watchdog-reset`: on native-USB (USB-Serial-JTAG) boards a plain RTS

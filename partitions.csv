@@ -1,5 +1,8 @@
-# Name, Type, SubType, Offset, Size, Flags
-nvs,      data, nvs,      0x9000,  0x20000,
-phy_init, data, phy,      0x29000, 0x1000,
-factory,  app,  factory,  0x30000, 0xBF0000,
-storage,  data, spiffs,   0xC20000,0x3E0000,
+# Name,   Type, SubType, Offset,   Size, Flags
+# nvs / phy_init / factory start where espflash's default table puts them,
+# so a board flashed before this table existed keeps its identity and
+# settings. "mtnodes" is a second NVS partition for the Meshtastic node list.
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xf000,   0x1000,
+factory,  app,  factory, 0x10000,  0xE00000,
+mtnodes,  data, nvs,     0xE10000, 0x40000,
