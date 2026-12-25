@@ -65,7 +65,7 @@ pub enum DecryptResult {
     },
 }
 
-const FIRMWARE_VERSION: &str = "LunarCore v1.4.0";
+const FIRMWARE_VERSION: &str = "LunarCore v1.5.0";
 const BAUD_RATE: u32 = 115200;
 const RX_BUFFER_SIZE: usize = 512;
 const DEFAULT_FREQUENCY: u32 = 915_000_000;
@@ -567,6 +567,12 @@ const NVS_KEY_MC_IDENT: &str = "mc_ident";
 const NVS_KEY_MT_OWNER: &str = "mt_owner";
 const NVS_KEY_MT_CFG: &str = "mt_cfg";
 const NVS_KEY_MT_NODES: &str = "mt_nodes";
+const NVS_KEY_RN_CFG: &str = "rn_cfg";
+const NVS_KEY_MC_ADVERTS: &str = "mc_adverts";
+/// The advert cache changes with every advert heard; write it rarely.
+const MC_ADVERTS_SAVE_MS: u32 = 30 * 60 * 1000;
+/// Frames a Reticulum host may have waiting for a clear channel.
+const RN_TXQ_MAX: usize = 16;
 /// Our device metrics go to the mesh hourly and to an attached app each minute.
 const MT_TELEMETRY_INTERVAL_MS: u32 = 60 * 60 * 1000;
 const MT_APP_TELEMETRY_INTERVAL_MS: u32 = 60 * 1000;
@@ -671,6 +677,20 @@ struct LunarCore<SPI, NSS, RESET, BUSY, DIO1, CTX = sx1262::NoFemCtx> {
     /// Last of our packets the app was told had been heard by the mesh.
     mt_last_implicit_ack: u32,
     last_msg: LastMsg,
+    /// Reticulum frames waiting for a clear channel (listen before talk).
+    rn_txq: std::collections::VecDeque<std::vec::Vec<u8>>,
+    /// When the head of `rn_txq` may go out; None = not scheduled yet.
+    rn_tx_due: Option<u32>,
+    rn_noise_floor: i16,
+    rn_noise_acc: i32,
+    rn_last_rssi: i16,
+    rn_rssi_at: u32,
+    /// A pop-up the main loop should show: title, text, milliseconds.
+    ui_note: Option<(heapless::String<21>, heapless::String<64>, u32)>,
+    /// Set when the Reticulum host drew to the screen.
+    rn_fb_dirty: bool,
+    /// Set when the Bluetooth identity must follow a mode change.
+    ble_profile_stale: bool,
     /// Set when the mode changed, so the main loop shows the splash.
     mode_changed: bool,
     /// When the serial line last went quiet (opens the AT-console window).
@@ -717,7 +737,16 @@ where
                 meshcore::LocalIdentity::from_seed(&h.finalize())
             });
         let mut mc = meshcore::MeshCore::new(mc_ident, rng::fill_random);
-        if let Some(b) = nvs::get_blob(NVS_KEY_MC_PREFS) {
+        if let Some(mut b) = nvs::get_blob(NVS_KEY_MC_PREFS) {
+            // Up to v1.4.0 the stored power was dBm at the antenna; it is
+            // now the SX1262 level, as in MeshCore itself. Convert so the
+            // radio keeps putting out what it did.
+            if b.len() > 43 && b[0] == meshcore::PREFS_MAGIC_V1 {
+                b[0] = meshcore::PREFS_MAGIC;
+                b[43] = sx_power_for(b[43] as i8) as u8;
+                nvs::set_blob(NVS_KEY_MC_PREFS, &b);
+                log::info!("[MeshCore] stored TX power converted to radio level {}", b[43] as i8);
+            }
             mc.load_prefs(&b);
         }
         if let Some(b) = nvs::get_blob(NVS_KEY_MC_CHANNELS) {
@@ -725,6 +754,9 @@ where
         }
         if let Some(b) = nvs::get_blob(NVS_KEY_MC_CONTACTS) {
             mc.load_contacts(&b);
+        }
+        if let Some(b) = nvs::get_bulk_blob(NVS_KEY_MC_ADVERTS) {
+            mc.load_advert_blobs(&b);
         }
         let mode = nvs::get_u8(NVS_KEY_MODE)
             .and_then(Mode::from_u8)
@@ -787,6 +819,15 @@ where
             mt_last_nodeinfo_reply: None,
             mt_last_implicit_ack: 0,
             last_msg: LastMsg::default(),
+            rn_txq: std::collections::VecDeque::new(),
+            rn_tx_due: None,
+            rn_noise_floor: -120,
+            rn_noise_acc: 0,
+            rn_last_rssi: -120,
+            rn_rssi_at: 0,
+            ui_note: None,
+            rn_fb_dirty: false,
+            ble_profile_stale: true,
             mode_changed: false,
             at_gate: None,
             pending_relay: None,
@@ -867,6 +908,10 @@ where
             self.pending_relay = None;
             self.mt_out.clear();
             self.mt_reliable.clear();
+            self.rn_txq.clear();
+            self.rn_tx_due = None;
+            self.rn_noise_acc = 0;
+            self.ble_profile_stale = true;
             self.air_busy_until = 0;
             if mode == Mode::Meshtastic {
                 // Introduce ourselves shortly after joining the mesh, and
@@ -1204,6 +1249,49 @@ where
             let _ = uart.write(b"NOISE: ");
             write_i16(uart, if n > 0 { (sum / n) as i16 } else { 0 });
             let _ = uart.write(b" dBm\r\nOK\r\n");
+        } else if cmd.starts_with(b"AT+BTPAIR") {
+            let pin = self.bt_pair();
+            let _ = uart.write(b"Bluetooth name: ");
+            let _ = uart.write(self.rnode_ble_name().as_bytes());
+            let _ = uart.write(b"\r\nPIN: ");
+            write_u32(uart, pin);
+            let _ = uart.write(b"\r\nOK\r\n");
+        } else if cmd.starts_with(b"AT+BTUNPAIR") {
+            let ok = self.ble.unpair_all();
+            let _ = uart.write(if ok { b"Paired devices forgotten\r\nOK\r\n" } else { b"ERROR\r\n" });
+        } else if cmd.starts_with(b"AT+BT") {
+            let _ = uart.write(b"Bluetooth name: ");
+            if self.ble.is_rnode_profile() {
+                let _ = uart.write(self.rnode_ble_name().as_bytes());
+                let _ = uart.write(b" (Reticulum, PIN pairing)");
+            } else {
+                let _ = uart.write(b"LunarCore");
+            }
+            let _ = uart.write(b"\r\nPaired devices: ");
+            write_u32(uart, self.ble.bond_count());
+            let _ = uart.write(b"\r\nConnected: ");
+            write_u32(uart, self.ble.connection_count() as u32);
+            let _ = uart.write(b"\r\nOK\r\n");
+        } else if cmd.starts_with(b"AT+RN") {
+            let c = self.rnode.config().clone();
+            let _ = uart.write(b"RNode radio: ");
+            let _ = uart.write(if self.rnode.is_online() { b"online " } else { b"offline " });
+            write_u32(uart, c.frequency);
+            let _ = uart.write(b" Hz BW ");
+            write_u32(uart, c.bandwidth);
+            let _ = uart.write(b" SF");
+            write_u32(uart, c.spreading_factor as u32);
+            let _ = uart.write(b" CR");
+            write_u32(uart, c.coding_rate as u32);
+            let _ = uart.write(b" ");
+            write_i16(uart, c.tx_power as i16);
+            let _ = uart.write(b" dBm\r\nNoise floor: ");
+            write_i16(uart, self.rn_noise_floor);
+            let _ = uart.write(b" dBm  TX queue: ");
+            write_u32(uart, self.rn_txq.len() as u32);
+            let _ = uart.write(b"  Saved config: ");
+            let _ = uart.write(if nvs::get_blob(NVS_KEY_RN_CFG).is_some() { b"yes" } else { b"no " });
+            let _ = uart.write(b"\r\nOK\r\n");
         } else if cmd.starts_with(b"AT+MCINFO") {
             let _ = uart.write(b"MeshCore name: ");
             let _ = uart.write(self.meshcore.prefs.name_str().as_bytes());
@@ -1282,6 +1370,10 @@ where
             let _ = uart.write(b" AT+REPEATER - Repeater status\r\n");
             let _ = uart.write(b" AT+REPEATER=n - Enable(1)/disable(0)\r\n");
             let _ = uart.write(b" AT+MT - Meshtastic radio, clock, counters\r\n");
+            let _ = uart.write(b" AT+RN - Reticulum radio, noise floor, queue\r\n");
+            let _ = uart.write(b" AT+BT - Bluetooth name and paired devices\r\n");
+            let _ = uart.write(b" AT+BTPAIR - Reticulum mode + show pairing PIN\r\n");
+            let _ = uart.write(b" AT+BTUNPAIR - Forget paired devices\r\n");
             let _ = uart.write(b" AT+NODES - Meshtastic node list\r\n");
             let _ = uart.write(b" AT+NODESAVE - Write node list to flash now\r\n");
             let _ = uart.write(b" AT+NODESCLEAR - Forget all nodes\r\n");
@@ -1519,7 +1611,9 @@ where
                     spreading_factor: p.sf,
                     bandwidth: sx1262::bandwidth_code(p.bw_hz),
                     coding_rate: p.cr.saturating_sub(4).clamp(1, 4),
-                    tx_power: sx_power_for(p.tx_power_dbm),
+                    // The SX1262 level itself, as MeshCore sets it on
+                    // this board (10 = about 22 dBm out, 22 = full power).
+                    tx_power: p.tx_power_dbm.clamp(-9, 22),
                     sync_word: 0x12,
                     preamble_length: 16,
                     crc_enabled: true,
@@ -1885,6 +1979,12 @@ where
                 nvs::set_blob(NVS_KEY_MC_CONTACTS, &self.meshcore.contacts_blob());
             }
         }
+        if let Some(t) = self.meshcore.advert_blobs_dirty_at {
+            if now.wrapping_sub(t) > MC_ADVERTS_SAVE_MS {
+                self.meshcore.advert_blobs_dirty_at = None;
+                nvs::set_bulk_blob(NVS_KEY_MC_ADVERTS, &self.meshcore.advert_blobs_blob());
+            }
+        }
         // Keep a recent wall-clock value in flash so adverts sent after a
         // reboot (before any app reconnects) are not seen as replays.
         if self.meshcore.clock_set_by_app && now.wrapping_sub(self.mc_last_rtc_save) > 1_800_000 {
@@ -1895,6 +1995,7 @@ where
             for k in [NVS_KEY_MC_PREFS, NVS_KEY_MC_CHANNELS, NVS_KEY_MC_CONTACTS, NVS_KEY_MC_IDENT] {
                 nvs::erase_key(k);
             }
+            nvs::set_bulk_blob(NVS_KEY_MC_ADVERTS, &[]);
             FreeRtos::delay_ms(300);
             unsafe { esp_idf_sys::esp_restart() };
         }
@@ -1903,6 +2004,9 @@ where
                 nvs::set_blob(NVS_KEY_MC_CONTACTS, &self.meshcore.contacts_blob());
             }
             nvs::set_blob(NVS_KEY_MC_PREFS, &self.meshcore.prefs_blob());
+            if self.meshcore.advert_blobs_dirty_at.is_some() {
+                nvs::set_bulk_blob(NVS_KEY_MC_ADVERTS, &self.meshcore.advert_blobs_blob());
+            }
             FreeRtos::delay_ms(200);
             unsafe { esp_idf_sys::esp_restart() };
         }
@@ -1939,10 +2043,15 @@ where
 
     #[inline(never)]
     fn handle_rnode_frame(&mut self, frame: &KissFrame, uart: &SerialIo) {
+        self.rnode.set_now(millis());
         if let Some(response) = self.rnode.process_frame(frame) {
             let encoded = response.encode();
             let _ = uart.write(&encoded);
         }
+        if let Some(out) = self.rnode.take_output() {
+            let _ = uart.write(&out);
+        }
+        self.rnode_actions();
         // RNS sends freq/bw/sf/cr, then RADIO_STATE(1). Storing them in
         // rnode.config alone leaves the SX1262 on stale parameters while
         // every getter echoes the new ones -- validateRadioState() passes
@@ -1959,27 +2068,15 @@ where
                 self.set_mode(Mode::Reticulum);
             }
             if self.rnode.get_tx_data(frame).is_some() {
-                // Real RNode prepends a 1-byte OTA header (sequence + split
-                // flag) to every LoRa payload and splits at 254 bytes; without
-                // it a real RNode strips the first payload byte as "header".
-                let fragments = self.rnode.make_ota_fragments(&frame.data);
-                self.rx_active = false;
-                let mut ok = true;
-                for frag in &fragments {
-                    if self.radio.transmit(frag).is_err() {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    self.stats.tx_packets += 1;
+                // Sent from service_rnode() once the channel is clear, as
+                // RNode firmware does, instead of on top of whoever is
+                // talking. A full queue drops the frame (Reticulum retries).
+                if self.rn_txq.len() < RN_TXQ_MAX {
+                    self.rn_txq.push_back(frame.data.to_vec());
                 } else {
                     self.stats.tx_errors += 1;
+                    log::warn!("[RNode] TX queue full, frame dropped");
                 }
-                if self.radio.start_rx(0).is_ok() {
-                    self.rx_active = true;
-                }
-                self.air_busy_until = millis();
             }
         }
         if self.rnode.is_online() && !self.rx_active {
@@ -1987,6 +2084,174 @@ where
                 self.rx_active = true;
             }
         }
+    }
+
+    /// Things a Reticulum host asked for that need the rest of the firmware.
+    #[inline(never)]
+    fn rnode_actions(&mut self) {
+        use rnode::RNodeAction;
+        while let Some(action) = self.rnode.take_action() {
+            match action {
+                RNodeAction::Reset => {
+                    log::info!("[RNode] host requested a reset");
+                    FreeRtos::delay_ms(100);
+                    unsafe { esp_idf_sys::esp_restart() };
+                }
+                RNodeAction::BtPair => {
+                    self.bt_pair();
+                }
+                RNodeAction::BtUnpair => {
+                    let ok = self.ble.unpair_all();
+                    log::info!("[BLE] bonds cleared by host: {}", ok);
+                }
+                // Bluetooth stays up: it also serves the other two apps.
+                RNodeAction::BtStart | RNodeAction::BtStop => {}
+                RNodeAction::ConfSave => {
+                    nvs::set_blob(NVS_KEY_RN_CFG, &self.rnode.conf_blob());
+                    log::info!("[RNode] radio configuration saved");
+                }
+                RNodeAction::ConfDelete => {
+                    nvs::erase_key(NVS_KEY_RN_CFG);
+                    log::info!("[RNode] saved radio configuration deleted");
+                }
+                RNodeAction::Display => self.rn_fb_dirty = true,
+            }
+        }
+    }
+
+    /// Name this device advertises under in Reticulum mode.
+    fn rnode_ble_name(&self) -> heapless::String<16> {
+        use core::fmt::Write;
+        let mut n: heapless::String<16> = heapless::String::new();
+        let id = self.identity.node_id;
+        let _ = write!(n, "RNode {:02X}{:02X}", (id >> 8) as u8, id as u8);
+        n
+    }
+
+    /// Open Bluetooth pairing for Reticulum apps: choose a PIN, show it,
+    /// and tell a host on the cable (it may pass it to the phone).
+    fn bt_pair(&mut self) -> u32 {
+        if self.mode != Mode::Reticulum {
+            self.set_mode(Mode::Reticulum);
+        }
+        let pin = self.ble.begin_pairing();
+        self.show_pin(pin);
+        if self.serial_protocol == Protocol::RNode && self.serial_source != SerialSource::BleNus {
+            self.rnode.indicate_bt_pin(pin);
+        }
+        pin
+    }
+
+    fn show_pin(&mut self, pin: u32) {
+        use core::fmt::Write;
+        let mut title: heapless::String<21> = heapless::String::new();
+        let _ = write!(title, "Pair {}", self.rnode_ble_name());
+        let mut text: heapless::String<64> = heapless::String::new();
+        let _ = write!(text, "PIN  {:03} {:03}     Enter it on the  phone or computer", pin / 1000, pin % 1000);
+        self.ui_note = Some((title, text, 60_000));
+    }
+
+    /// Idle-channel RSSI twice a second, averaged into a noise floor the
+    /// way RNode firmware keeps it (x16 fixed point, ~8 s time constant).
+    /// Reticulum hosts and the MeshCore app both show it.
+    fn sample_noise(&mut self, now: u32) {
+        if now.wrapping_sub(self.rn_rssi_at) < 500 || !self.rx_active {
+            return;
+        }
+        self.rn_rssi_at = now;
+        if let Ok(r) = self.radio.get_rssi() {
+            self.rn_last_rssi = r;
+            if !self.air_is_busy(now) {
+                if self.rn_noise_acc == 0 {
+                    self.rn_noise_acc = r as i32 * 16;
+                } else {
+                    self.rn_noise_acc += r as i32 - self.rn_noise_acc / 16;
+                }
+                self.rn_noise_floor = (self.rn_noise_acc / 16) as i16;
+            }
+        }
+        self.meshcore.stats.noise_floor = self.rn_noise_floor;
+    }
+
+    /// Reticulum housekeeping: channel measurements, the reports RNode
+    /// firmware pushes to its host, and the transmit queue.
+    #[inline(never)]
+    fn service_rnode(&mut self, now: u32, uart: &SerialIo) {
+        if self.mode != Mode::Reticulum {
+            return;
+        }
+        self.rnode.set_now(now);
+        let busy = self.air_is_busy(now);
+        self.rnode.set_channel_rssi(self.rn_last_rssi, self.rn_noise_floor);
+        let mv = self.battery.voltage_mv;
+        self.rnode.set_battery_voltage(mv.min(u16::MAX as u32) as u16);
+        // 1 discharging, 2 charging (USB power: the divider reads outside
+        // a cell's range), as RNode firmware reports it.
+        self.rnode.set_battery_state(if mv < 2500 || mv > 4250 { 2 } else { 1 });
+
+        let attached = self.serial_protocol == Protocol::RNode;
+        if attached && self.rnode.is_online() {
+            self.rnode.periodic(now);
+        }
+        if let Some(out) = self.rnode.take_output() {
+            if attached {
+                uart.set_active(self.serial_source);
+                let _ = uart.write(&out);
+            }
+        }
+        self.rnode_actions();
+
+        // Transmit queue: wait a DIFS plus a random number of slots after
+        // the channel was last busy, then send if it is still clear.
+        if self.rn_txq.is_empty() || !self.rnode.is_online() {
+            self.rn_tx_due = None;
+            return;
+        }
+        let due = match self.rn_tx_due {
+            Some(d) => d,
+            None => {
+                let d = now.wrapping_add(self.rnode.csma_backoff_ms());
+                self.rn_tx_due = Some(d);
+                d
+            }
+        };
+        if busy {
+            // Someone is on the air: start the wait over once they finish.
+            self.rn_tx_due = None;
+            return;
+        }
+        if (now.wrapping_sub(due) as i32) < 0 {
+            return;
+        }
+        if !self.rnode.airtime_allows_tx(now) {
+            // The host's airtime limit is reached; look again shortly.
+            self.rn_tx_due = Some(now.wrapping_add(250));
+            return;
+        }
+        let Some(data) = self.rn_txq.pop_front() else { return };
+        self.rn_tx_due = None;
+        // RNode prepends a 1-byte header (sequence + split flag) to every
+        // LoRa payload and splits at 254 bytes; without it a real RNode
+        // would strip the first payload byte as "header".
+        let fragments = self.rnode.make_ota_fragments(&data);
+        self.rx_active = false;
+        let mut ok = true;
+        for frag in &fragments {
+            if self.radio.transmit(frag).is_err() {
+                ok = false;
+                break;
+            }
+            self.rnode.note_tx(millis(), frag.len());
+        }
+        if ok {
+            self.stats.tx_packets += 1;
+        } else {
+            self.stats.tx_errors += 1;
+        }
+        if self.radio.start_rx(0).is_ok() {
+            self.rx_active = true;
+        }
+        self.air_busy_until = millis();
     }
 
     /// Deliver a received LoRa frame according to the mode the radio is in.
@@ -2233,6 +2498,7 @@ where
                 // that is how RNode firmware reports them and what RNS parses.
                 // process_lora_packet strips the RNode OTA header and returns
                 // None while a split packet is still being reassembled.
+                self.rnode.note_rx(millis(), data.len());
                 if self.serial_protocol == Protocol::RNode {
                     if let Some(frame) = self.rnode.process_lora_packet(data, rssi, snr) {
                         let _ = uart.write(&frame.encode());
@@ -2588,7 +2854,11 @@ where
                 );
                 let _ = write!(l[1], "Radio {}", if self.rnode.is_online() { "online" } else { "offline" });
                 let _ = write!(l[2], "RX {}  TX {}", self.stats.rx_packets, self.stats.tx_packets);
-                let _ = write!(l[3], "RNode KISS interface");
+                if self.ble.bond_count() > 0 {
+                    let _ = write!(l[3], "{} paired", self.rnode_ble_name());
+                } else {
+                    let _ = write!(l[3], "{}", self.rnode_ble_name());
+                }
             }
         }
         l
@@ -3040,6 +3310,22 @@ fn run_lunarcore() -> ! {
         lunarcore.mt_next_position = t.wrapping_add(2 * 60 * 1000 + (rng::random_u32() % 60_000));
         lunarcore.mt_nodes_saved_at = t;
     }
+    // RNode identity for Reticulum tools: serial from the node id, and the
+    // radio parameters a host saved with CONF_SAVE, if any.
+    {
+        let mut serial_no = [0u8; 16];
+        serial_no[..4].copy_from_slice(&lunarcore.identity.node_id.to_be_bytes());
+        lunarcore.rnode.set_serial(&serial_no);
+        lunarcore.rnode.set_random_seed(rng::random_u32());
+        if let Some(b) = nvs::get_blob(NVS_KEY_RN_CFG) {
+            if lunarcore.rnode.load_conf_blob(&b) {
+                log::info!("[RNode] saved radio configuration restored");
+                if lunarcore.mode == Mode::Reticulum {
+                    lunarcore.apply_radio_config();
+                }
+            }
+        }
+    }
     lunarcore.repeater_enabled = load_repeater_setting();
     log::info!("[INIT] LunarCore OK (repeater: {})", if lunarcore.repeater_enabled { "ON" } else { "OFF" });
 
@@ -3160,7 +3446,7 @@ fn run_lunarcore() -> ! {
                             lunarcore.process_serial_byte(b, &serial);
                         }
                         if let Some(ble_out) = serial.take_ble_tx() {
-                            let _ = lunarcore.ble.nus_send(packet.conn_handle, &ble_out);
+                            let _ = lunarcore.ble.nus_send_stream(packet.conn_handle, &ble_out);
                         }
                     }
                 }
@@ -3174,6 +3460,36 @@ fn run_lunarcore() -> ! {
             lunarcore.ble.nus_broadcast(&ble_out);
         }
 
+        // Bluetooth identity follows the mode: an RNode in Reticulum mode
+        // (that is what Reticulum apps look for), LunarCore otherwise.
+        if lunarcore.ble_profile_stale && lunarcore.ble.is_synced() {
+            lunarcore.ble_profile_stale = false;
+            if lunarcore.mode == Mode::Reticulum {
+                let name = lunarcore.rnode_ble_name();
+                lunarcore.ble.set_profile(&name, true);
+            } else {
+                lunarcore.ble.set_profile("LunarCore", false);
+            }
+        }
+        while let Some(ev) = lunarcore.ble.poll_control_event() {
+            if let ble::BleEvent::PasskeyDisplay { pin, .. } = ev {
+                lunarcore.show_pin(pin);
+                if lunarcore.serial_protocol == Protocol::RNode
+                    && lunarcore.serial_source != SerialSource::BleNus
+                {
+                    lunarcore.rnode.indicate_bt_pin(pin);
+                }
+            } else if let ble::BleEvent::EncryptionChanged { encrypted: true, .. } = ev {
+                if lunarcore.ble.is_rnode_profile() {
+                    lunarcore.ui_note = Some((
+                        "Bluetooth".try_into().unwrap_or_default(),
+                        "Paired. Reticulum apps can connect now.".try_into().unwrap_or_default(),
+                        4_000,
+                    ));
+                }
+            }
+        }
+
         // Keep advertising whenever the host is up and we have free slots
         if lunarcore.ble.is_synced()
             && !lunarcore.ble.is_advertising()
@@ -3182,7 +3498,10 @@ fn run_lunarcore() -> ! {
             if let Err(e) = lunarcore.ble.start_advertising() {
                 log::warn!("[BLE] Advertising start failed: {:?}", e);
             } else {
-                log::info!("[BLE] Advertising as 'LunarCore' (NUS + Meshtastic)");
+                log::info!(
+                    "[BLE] Advertising as '{}'",
+                    if lunarcore.ble.is_rnode_profile() { "RNode (Reticulum)" } else { "LunarCore" }
+                );
             }
         }
 
@@ -3226,6 +3545,8 @@ fn run_lunarcore() -> ! {
 
         lunarcore.service_meshcore(now, &serial);
         lunarcore.service_meshtastic(now, &serial);
+        lunarcore.sample_noise(now);
+        lunarcore.service_rnode(now, &serial);
 
         if lunarcore.led.update(now) {
             if lunarcore.led.is_on {
@@ -3326,8 +3647,14 @@ fn run_lunarcore() -> ! {
                     let line = lunarcore.announce(now);
                     ui_state.toast(lunarcore.mode.title(), line, now);
                 }
+                ui::UiAction::PairBluetooth => {
+                    lunarcore.bt_pair();
+                }
                 ui::UiAction::None => {}
             }
+        }
+        if let Some((title, text, ms)) = lunarcore.ui_note.take() {
+            ui_state.toast_for(&title, &text, now, ms);
         }
 
         if lunarcore.mode_changed {
@@ -3349,6 +3676,9 @@ fn run_lunarcore() -> ! {
         }
 
         let splash_showing = (now.wrapping_sub(splash_hold_until) as i32) < 0;
+        if core::mem::take(&mut lunarcore.rn_fb_dirty) {
+            ui_state.dirty = true;
+        }
         let ui_dirty = ui_state.tick(lunarcore.last_msg.count, now);
         if !splash_showing
             && (ui_dirty || (ui_state.is_awake() && now.wrapping_sub(last_render) >= 500))
@@ -3366,6 +3696,11 @@ fn run_lunarcore() -> ! {
                     Mode::Reticulum => "RNode interface",
                 },
                 node_id: lunarcore.identity.node_id,
+                ext_fb: if lunarcore.mode == Mode::Reticulum {
+                    lunarcore.rnode.external_framebuffer()
+                } else {
+                    None
+                },
                 battery_pct: lunarcore.battery.percentage,
                 battery_mv: mv,
                 // No cell fitted (or charging): the divider reads far

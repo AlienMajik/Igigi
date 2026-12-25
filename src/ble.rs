@@ -98,6 +98,8 @@ pub enum BleEvent {
     Unsubscribed { conn_handle: u16, service: ServiceType },
     DataReceived { conn_handle: u16, service: ServiceType, data: Vec<u8, RX_BUFFER_SIZE> },
     EncryptionChanged { conn_handle: u16, encrypted: bool },
+    /// A phone is pairing: show this six-digit PIN to the user.
+    PasskeyDisplay { conn_handle: u16, pin: u32 },
 }
 
 #[derive(Debug, Clone)]
@@ -146,10 +148,17 @@ impl BleConnection {
 }
 
 static BLE_STATE: Mutex<RefCell<Option<BleState>>> = Mutex::new(RefCell::new(None));
-static EVENT_QUEUE: Mutex<RefCell<Deque<BleEvent, 16>>> = Mutex::new(RefCell::new(Deque::new()));
+static EVENT_QUEUE: Mutex<RefCell<Deque<BleEvent, 24>>> = Mutex::new(RefCell::new(Deque::new()));
 static ADVERTISING: AtomicBool = AtomicBool::new(false);
 static SYNCED: AtomicBool = AtomicBool::new(false);
 static CONNECTION_COUNT: AtomicU16 = AtomicU16::new(0);
+/// Advertising as an RNode (Reticulum mode): NUS in the advertisement,
+/// own static address, PIN pairing with bonding.
+static RNODE_PROFILE: AtomicBool = AtomicBool::new(false);
+/// PIN for the pairing in progress or about to start; 0 = pick a new one.
+static PAIRING_PIN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// The RNode personality's static random address was accepted by the stack.
+static RND_ADDR_OK: AtomicBool = AtomicBool::new(false);
 
 // Characteristic value handles, filled in by the NimBLE stack during service
 // registration (via the val_handle out-pointers in the characteristic defs).
@@ -261,6 +270,9 @@ impl BleManager {
 
         ble_hs_cfg.sync_cb = Some(on_sync);
         ble_hs_cfg.reset_cb = Some(on_reset);
+        // Bonds are kept in flash (CONFIG_BT_NIMBLE_NVS_PERSIST).
+        ble_hs_cfg.store_status_cb = Some(ble_store_util_status_rr);
+        nimble_glue::remember_default_security();
 
         // Standard GAP + GATT services (device name, appearance, service-changed).
         ::log::info!("[BLE] gap/gatt svc init...");
@@ -269,6 +281,7 @@ impl BleManager {
 
         ::log::info!("[BLE] registering LunarCore services...");
         register_services()?;
+        nimble_glue::store_init();
 
         let mut name_buf = [0u8; 32];
         let len = device_name.as_bytes().len().min(31);
@@ -286,6 +299,131 @@ impl BleManager {
 
     pub fn is_synced(&self) -> bool {
         SYNCED.load(Ordering::SeqCst)
+    }
+
+    /// Switch the Bluetooth personality. In Reticulum mode the device must
+    /// look like an RNode to be found: name "RNode XXXX", the Nordic UART
+    /// service in the advertisement itself, and PIN pairing with bonding
+    /// (Reticulum and Columba only use bonded devices). It gets its own
+    /// address so a phone keeps "RNode XXXX" and "LunarCore" apart.
+    /// Advertising restarts with the new identity from the main loop.
+    pub fn set_profile(&mut self, name: &str, rnode: bool) {
+        if !self.initialized {
+            return;
+        }
+        let changed = critical_section::with(|cs| {
+            let mut st = BLE_STATE.borrow(cs).borrow_mut();
+            match st.as_mut() {
+                Some(s) => {
+                    let same = &s.device_name[..s.device_name_len] == name.as_bytes()
+                        && RNODE_PROFILE.load(Ordering::SeqCst) == rnode;
+                    if !same {
+                        let n = name.as_bytes().len().min(31);
+                        s.device_name = [0; 32];
+                        s.device_name[..n].copy_from_slice(&name.as_bytes()[..n]);
+                        s.device_name_len = n;
+                    }
+                    !same
+                }
+                None => false,
+            }
+        });
+        if !changed {
+            return;
+        }
+        RNODE_PROFILE.store(rnode, Ordering::SeqCst);
+        #[cfg(target_arch = "xtensa")]
+        unsafe {
+            let mut buf = [0u8; 32];
+            let n = name.as_bytes().len().min(31);
+            buf[..n].copy_from_slice(&name.as_bytes()[..n]);
+            let _ = esp_idf_sys::ble_svc_gap_device_name_set(buf.as_ptr() as *const core::ffi::c_char);
+            nimble_glue::apply_security(rnode);
+            if ADVERTISING.load(Ordering::SeqCst) {
+                let _ = esp_idf_sys::ble_gap_adv_stop();
+                ADVERTISING.store(false, Ordering::SeqCst);
+            }
+        }
+        ::log::info!("[BLE] identity '{}' ({})", name, if rnode { "RNode, PIN pairing" } else { "standard" });
+    }
+
+    pub fn is_rnode_profile(&self) -> bool {
+        RNODE_PROFILE.load(Ordering::SeqCst)
+    }
+
+    /// Open a pairing: choose the PIN the next phone must enter.
+    pub fn begin_pairing(&self) -> u32 {
+        let pin = 100_000 + crate::rng::random_u32() % 900_000;
+        PAIRING_PIN.store(pin, Ordering::SeqCst);
+        pin
+    }
+
+    /// Forget every bonded phone or computer.
+    pub fn unpair_all(&self) -> bool {
+        #[cfg(target_arch = "xtensa")]
+        unsafe {
+            return esp_idf_sys::ble_store_clear() == 0;
+        }
+        #[cfg(not(target_arch = "xtensa"))]
+        false
+    }
+
+    /// Number of bonded devices.
+    pub fn bond_count(&self) -> u32 {
+        #[cfg(target_arch = "xtensa")]
+        unsafe {
+            let mut n: core::ffi::c_int = 0;
+            if esp_idf_sys::ble_store_util_count(
+                esp_idf_sys::BLE_STORE_OBJ_TYPE_OUR_SEC as core::ffi::c_int,
+                &mut n,
+            ) == 0
+            {
+                return n.max(0) as u32;
+            }
+        }
+        0
+    }
+
+    /// Next connection/pairing event (everything except received data,
+    /// which read_with_service() hands out).
+    pub fn poll_control_event(&self) -> Option<BleEvent> {
+        if !self.initialized {
+            return None;
+        }
+        critical_section::with(|cs| {
+            let mut queue = EVENT_QUEUE.borrow(cs).borrow_mut();
+            if !queue.iter().any(|e| !matches!(e, BleEvent::DataReceived { .. })) {
+                return None;
+            }
+            let mut temp: Deque<BleEvent, 24> = Deque::new();
+            let mut result = None;
+            while let Some(event) = queue.pop_front() {
+                if result.is_none() && !matches!(event, BleEvent::DataReceived { .. }) {
+                    result = Some(event);
+                    continue;
+                }
+                let _ = temp.push_back(event);
+            }
+            while let Some(event) = temp.pop_front() {
+                let _ = queue.push_back(event);
+            }
+            result
+        })
+    }
+
+    /// Send a byte stream (Reticulum KISS) to one NUS client, waiting out
+    /// momentary buffer shortages so no part of a frame is lost.
+    pub fn nus_send_stream(&self, conn_handle: u16, data: &[u8]) -> usize {
+        let Some(max_payload) = self.nus_max_payload(conn_handle) else {
+            return 0;
+        };
+        let handle = nus_tx_handle();
+        for chunk in data.chunks(max_payload.max(20)) {
+            if notify_patient(conn_handle, handle, chunk).is_err() {
+                return 0;
+            }
+        }
+        data.len()
     }
 
     pub fn start_advertising(&mut self) -> Result<(), BleError> {
@@ -309,7 +447,11 @@ impl BleManager {
                 } else {
                     "LunarCore".try_into().unwrap_or_default()
                 };
-                (build_adv_data(&name), build_scan_rsp(&name))
+                if RNODE_PROFILE.load(Ordering::SeqCst) {
+                    (build_rnode_adv_data(), build_rnode_scan_rsp(&name))
+                } else {
+                    (build_adv_data(&name), build_scan_rsp(&name))
+                }
             });
 
             let rc = ble_gap_adv_set_data(adv_data.as_ptr(), adv_data.len() as i32);
@@ -328,8 +470,13 @@ impl BleManager {
             adv_params.itvl_max = 320; // 200ms
             adv_params.channel_map = 0x07;
 
+            let own_addr = if RNODE_PROFILE.load(Ordering::SeqCst) && RND_ADDR_OK.load(Ordering::SeqCst) {
+                BLE_OWN_ADDR_RANDOM as u8
+            } else {
+                BLE_OWN_ADDR_PUBLIC as u8
+            };
             let rc = ble_gap_adv_start(
-                BLE_OWN_ADDR_PUBLIC as u8,
+                own_addr,
                 core::ptr::null(),
                 i32::MAX, // BLE_HS_FOREVER
                 &adv_params,
@@ -404,7 +551,7 @@ impl BleManager {
             let chunk_size = max_payload.max(20);
             let mut ok = true;
             for chunk in data.chunks(chunk_size) {
-                if notify(conn_handle, handle, chunk).is_err() {
+                if notify_patient(conn_handle, handle, chunk).is_err() {
                     ok = false;
                     break;
                 }
@@ -572,7 +719,7 @@ impl BleManager {
             if !has_data {
                 return None;
             }
-            let mut temp: Deque<BleEvent, 16> = Deque::new();
+            let mut temp: Deque<BleEvent, 24> = Deque::new();
             let mut result = None;
             while let Some(event) = queue.pop_front() {
                 if result.is_none() {
@@ -633,6 +780,29 @@ fn notify(conn_handle: u16, chr_val_handle: u16, data: &[u8]) -> Result<(), BleE
     #[cfg(not(target_arch = "xtensa"))]
     let _ = (conn_handle, data);
     Ok(())
+}
+
+/// Like `notify`, but a full transmit buffer is waited out (up to ~200 ms)
+/// instead of dropping the chunk: a byte stream must arrive whole.
+fn notify_patient(conn_handle: u16, chr_val_handle: u16, data: &[u8]) -> Result<(), BleError> {
+    let mut tries = 0;
+    loop {
+        match notify(conn_handle, chr_val_handle, data) {
+            Ok(()) => return Ok(()),
+            // 7 = BLE_HS_ENOTCONN: the client is gone.
+            Err(BleError::StackError(7)) => return Err(BleError::NotConnected),
+            Err(e) => {
+                tries += 1;
+                if tries > 20 {
+                    return Err(e);
+                }
+                #[cfg(target_arch = "xtensa")]
+                unsafe {
+                    esp_idf_sys::vTaskDelay(1);
+                }
+            }
+        }
+    }
 }
 
 // ============================ NimBLE glue (device only) ============================
@@ -762,7 +932,70 @@ mod nimble_glue {
         nimble_port_freertos_deinit();
     }
 
+    extern "C" {
+        fn ble_store_config_init();
+    }
+
+    pub unsafe fn store_init() {
+        ble_store_config_init();
+    }
+
+    /// Security settings as the stack started with them: (io capability,
+    /// bonding, MITM, our key distribution, their key distribution, SC).
+    static mut DEFAULT_SM: (u8, u8, u8, u8, u8, u8) = (3, 0, 0, 0, 0, 1);
+
+    pub unsafe fn remember_default_security() {
+        let cfg = &*core::ptr::addr_of!(ble_hs_cfg);
+        let d = (
+            cfg.sm_io_cap,
+            cfg.sm_bonding() as u8,
+            cfg.sm_mitm() as u8,
+            cfg.sm_our_key_dist,
+            cfg.sm_their_key_dist,
+            cfg.sm_sc() as u8,
+        );
+        core::ptr::addr_of_mut!(DEFAULT_SM).write(d);
+    }
+
+    /// RNode personality: the device shows a PIN, the phone types it, and
+    /// the keys are stored (LE Secure Connections, MITM protection,
+    /// bonding) -- as RNode firmware does. Otherwise the stack's defaults,
+    /// exactly as before this personality existed.
+    pub unsafe fn apply_security(rnode: bool) {
+        let cfg = &mut *core::ptr::addr_of_mut!(ble_hs_cfg);
+        if rnode {
+            cfg.sm_io_cap = BLE_HS_IO_DISPLAY_ONLY as u8;
+            cfg.set_sm_bonding(1);
+            cfg.set_sm_mitm(1);
+            cfg.set_sm_sc(1);
+            let keys = (BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID) as u8;
+            cfg.sm_our_key_dist = keys;
+            cfg.sm_their_key_dist = keys;
+        } else {
+            let d = core::ptr::addr_of!(DEFAULT_SM).read();
+            cfg.sm_io_cap = d.0;
+            cfg.set_sm_bonding(d.1 as _);
+            cfg.set_sm_mitm(d.2 as _);
+            cfg.sm_our_key_dist = d.3;
+            cfg.sm_their_key_dist = d.4;
+            cfg.set_sm_sc(d.5 as _);
+        }
+    }
+
     pub unsafe extern "C" fn on_sync() {
+        // Static random address for the RNode personality, derived from the
+        // public one so it never changes (bonds are tied to it).
+        let mut addr = [0u8; 6];
+        if ble_hs_id_copy_addr(BLE_ADDR_PUBLIC as u8, addr.as_mut_ptr(), core::ptr::null_mut()) == 0 {
+            addr[0] ^= 0x52;
+            addr[1] ^= 0x4E;
+            addr[5] |= 0xC0;
+            if ble_hs_id_set_rnd(addr.as_ptr()) == 0 {
+                RND_ADDR_OK.store(true, Ordering::SeqCst);
+            } else {
+                ::log::warn!("[BLE] static address rejected; RNode personality uses the public one");
+            }
+        }
         SYNCED.store(true, Ordering::SeqCst);
         ::log::info!("[BLE] Host/controller synced");
     }
@@ -902,7 +1135,42 @@ mod nimble_glue {
                         }
                     }
                 });
+                if encrypted {
+                    // The next pairing gets a fresh PIN.
+                    PAIRING_PIN.store(0, Ordering::SeqCst);
+                }
+                ::log::info!("[BLE] link encryption {} (handle {})", if encrypted { "on" } else { "failed" }, enc.conn_handle);
                 push_event(BleEvent::EncryptionChanged { conn_handle: enc.conn_handle, encrypted });
+            }
+            BLE_GAP_EVENT_PASSKEY_ACTION => {
+                let pk = event.__bindgen_anon_1.passkey;
+                let mut io: ble_sm_io = core::mem::zeroed();
+                io.action = pk.params.action;
+                if pk.params.action as u32 == BLE_SM_IOACT_DISP {
+                    let mut pin = PAIRING_PIN.load(Ordering::SeqCst);
+                    if pin == 0 {
+                        pin = 100_000 + esp_random() % 900_000;
+                        PAIRING_PIN.store(pin, Ordering::SeqCst);
+                    }
+                    io.__bindgen_anon_1.passkey = pin;
+                    let rc = ble_sm_inject_io(pk.conn_handle, &mut io);
+                    ::log::info!("[BLE] pairing PIN {:06} (rc {})", pin, rc);
+                    push_event(BleEvent::PasskeyDisplay { conn_handle: pk.conn_handle, pin });
+                } else if pk.params.action as u32 == BLE_SM_IOACT_NUMCMP {
+                    io.__bindgen_anon_1.numcmp_accept = 1;
+                    let _ = ble_sm_inject_io(pk.conn_handle, &mut io);
+                    push_event(BleEvent::PasskeyDisplay { conn_handle: pk.conn_handle, pin: pk.params.numcmp });
+                }
+            }
+            BLE_GAP_EVENT_REPEAT_PAIRING => {
+                // The phone forgot us but we still hold its keys: drop the
+                // old bond and let it pair again.
+                let rp = event.__bindgen_anon_1.repeat_pairing;
+                let mut desc: ble_gap_conn_desc = core::mem::zeroed();
+                if ble_gap_conn_find(rp.conn_handle, &mut desc) == 0 {
+                    let _ = ble_store_util_delete_peer(&desc.peer_id_addr);
+                }
+                return BLE_GAP_REPEAT_PAIRING_RETRY as core::ffi::c_int;
             }
             _ => {}
         }
@@ -1044,9 +1312,52 @@ pub fn build_scan_rsp(name: &str) -> Vec<u8, MAX_SCAN_RSP> {
     data
 }
 
+/// RNode personality advertisement: flags + the Nordic UART service UUID.
+/// Reticulum's scanner and Columba's scan filter both look for the UUID,
+/// and a filter only reliably sees what is in the advertisement proper.
+pub fn build_rnode_adv_data() -> Vec<u8, MAX_ADV_DATA> {
+    let mut data: Vec<u8, MAX_ADV_DATA> = Vec::new();
+    let _ = data.extend_from_slice(&[0x02, 0x01, 0x06]);
+    // Complete list of 128-bit service UUIDs
+    let _ = data.extend_from_slice(&[17, 0x07]);
+    let _ = data.extend_from_slice(&nus::SERVICE);
+    data
+}
+
+/// RNode personality scan response: the complete name ("RNode XXXX") and,
+/// when it fits, the Meshtastic service so that app can still find the
+/// device and switch it back.
+pub fn build_rnode_scan_rsp(name: &str) -> Vec<u8, MAX_SCAN_RSP> {
+    let mut data: Vec<u8, MAX_SCAN_RSP> = Vec::new();
+    let n = name.as_bytes().len().min(MAX_SCAN_RSP - 2);
+    let _ = data.push((n + 1) as u8);
+    let _ = data.push(0x09);
+    let _ = data.extend_from_slice(&name.as_bytes()[..n]);
+    if data.len() + 18 <= MAX_SCAN_RSP {
+        let _ = data.extend_from_slice(&[17, 0x07]);
+        let _ = data.extend_from_slice(&meshtastic::SERVICE);
+    }
+    data
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rnode_personality_advertises_nus_and_its_name() {
+        let adv = build_rnode_adv_data();
+        assert_eq!(adv.len(), 21);
+        assert_eq!(&adv[..5], &[0x02, 0x01, 0x06, 17, 0x07]);
+        assert_eq!(&adv[5..21], &nus::SERVICE);
+        let rsp = build_rnode_scan_rsp("RNode 5A3F");
+        assert_eq!(rsp[0] as usize, 1 + 10);
+        assert_eq!(rsp[1], 0x09);
+        assert_eq!(&rsp[2..12], b"RNode 5A3F");
+        assert_eq!(&rsp[12..14], &[17, 0x07]);
+        assert_eq!(&rsp[14..], &meshtastic::SERVICE);
+        assert_eq!(rsp.len(), 30);
+    }
 
     #[test]
     fn test_nus_uuids() {

@@ -408,6 +408,17 @@ fn persistence_roundtrip() {
     // The clock resumes no earlier than where it was saved.
     assert!(n.rtc_now() >= 1_800_000_000);
     assert!(!n.load_prefs(&[0u8; 10]));
+
+    // The advert cache survives too, so Bob can be shared after a reboot.
+    let ab = s.a.advert_blobs_blob();
+    assert!(ab.len() > 33 + 100);
+    let bob = n.contacts[0].pub_key;
+    assert!(n.advert_blob(&bob).is_none());
+    n.load_advert_blobs(&ab);
+    assert_eq!(n.advert_blob(&bob), s.a.advert_blob(&bob));
+    // Truncated or foreign data is ignored, not trusted.
+    n.load_advert_blobs(&ab[..40]);
+    assert!(n.advert_blob(&bob).is_none());
 }
 
 #[test]

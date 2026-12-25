@@ -71,6 +71,7 @@ fn data(mode: Mode) -> UiData<'static> {
         link: if mode == Mode::Reticulum { Link::Usb } else { Link::Ble },
         node_name: name,
         node_id: 0xdb84_5651,
+        ext_fb: None,
         battery_pct: 78,
         battery_mv: 3980,
         usb_power: mode == Mode::Reticulum,

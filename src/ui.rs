@@ -132,6 +132,8 @@ pub struct UiData<'a> {
     pub link: Link,
     pub node_name: &'a str,
     pub node_id: u32,
+    /// 64x64 picture a Reticulum host drew (8 bytes per row, MSB first).
+    pub ext_fb: Option<&'a [u8; 512]>,
     pub battery_pct: u8,
     pub battery_mv: u32,
     pub usb_power: bool,
@@ -165,6 +167,8 @@ pub enum UiAction {
     SwitchMode(Mode),
     /// Send an advert / announce / node-info for the current mode.
     Announce,
+    /// Show a Bluetooth pairing PIN (Reticulum mode).
+    PairBluetooth,
 }
 
 const MENU_TIMEOUT_MS: u32 = 8_000;
@@ -184,7 +188,7 @@ pub struct Ui {
     pub dirty: bool,
 }
 
-const MENU_ITEMS: usize = 5;
+const MENU_ITEMS: usize = 6;
 
 impl Ui {
     pub fn new() -> Self {
@@ -235,6 +239,13 @@ impl Ui {
         self.wake(now);
     }
 
+    /// A pop-up that stays for `ms` (a pairing PIN needs longer than a
+    /// status note). Any button press dismisses it.
+    pub fn toast_for(&mut self, title: &str, text: &str, now: u32, ms: u32) {
+        self.toast(title, text, now);
+        self.toast_until = now.wrapping_add(ms);
+    }
+
     pub fn on_button(&mut self, ev: ButtonEvent, current: Mode, now: u32) -> UiAction {
         self.dirty = true;
         if !self.awake {
@@ -275,6 +286,7 @@ impl Ui {
                         }
                     }
                     3 => UiAction::Announce,
+                    4 => UiAction::PairBluetooth,
                     _ => UiAction::None,
                 }
             }
@@ -314,6 +326,15 @@ impl Ui {
         d.clear();
         if let Some(sel) = self.menu {
             self.draw_menu(d, data, sel);
+        } else if let (Some(fb), Page::Home) = (data.ext_fb, self.page()) {
+            // The host owns the first page while its picture is switched on.
+            for y in 0..64usize {
+                for x in 0..64usize {
+                    if fb[y * 8 + x / 8] & (0x80 >> (x % 8)) != 0 {
+                        d.set_pixel(32 + x, y, true);
+                    }
+                }
+            }
         } else {
             self.draw_banner(d, data);
             match self.page() {
@@ -578,9 +599,9 @@ impl Ui {
     {
         d.fill_rect(0, 0, DISPLAY_WIDTH, 9, true);
         d.draw_text_inverted(2, 1, "SELECT MODE");
-        let labels = ["Meshtastic", "MeshCore", "Reticulum", "Send advert", "Back"];
+        let labels = ["Meshtastic", "MeshCore", "Reticulum", "Send advert", "Pair Bluetooth", "Back"];
         for (i, label) in labels.iter().enumerate() {
-            let y = 11 + i * 10;
+            let y = 10 + i * 9;
             let current = i < 3 && Mode::ALL[i] == data.mode;
             if i == sel {
                 d.fill_rect(0, y - 1, DISPLAY_WIDTH, 9, true);

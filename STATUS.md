@@ -1,6 +1,64 @@
 # LunarCore — Working State & TODO
 
-Snapshot: 2026-12-24. Firmware **v1.4.0**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
+Snapshot: 2026-12-24. Firmware **v1.5.0**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
+
+## v1.5.0 — Reticulum as a full RNode, Bluetooth pairing, MeshCore parity (2026-12-24)
+
+Checked against RNode_Firmware 1.86, RNS 1.6.2, Columba and MeshChatX sources,
+and MeshCore 1.19.0 `MyMesh.cpp` (its command list already matched one-for-one).
+
+**Reticulum (`rnode.rs`, `process_reference`)**
+- Reports as Heltec LoRa32 V4 (product C3, model C8, board 3F), firmware 1.86,
+  with an EEPROM image (`CMD_ROM_READ`, MD5 checksum, info lock) that
+  `rnodeconf --info` accepts. Device hash, firmware hashes, config read.
+- Command codes that clashed with RNode's (0x56, 0x57, 0x60, 0x53, 0x54...)
+  now mean what RNode means. Unknown commands are ignored: the old
+  `CMD_ERROR 0xFF` reply made RNS declare a hardware failure.
+- Reply layouts RNS parses: channel stats 11 bytes (airtime and channel load
+  short/long, current RSSI, noise floor, interference), PHY stats 12 bytes,
+  CSMA 3 bytes, battery, 1-byte random, 2-byte airtime limits. Pushed
+  unsolicited on RNode's schedule (stats 7.5 s, battery 15 s, PHY on retune).
+- TX power to 28 dBm at the antenna (was capped at 22). 0xFF queries no longer
+  change SF/CR. Preamble as RNode: >= 18 symbols and >= 24 ms (was 8).
+- **Listen before talk**: host frames are queued (16) and sent after DIFS + a
+  random 0-14 slots of clear channel, instead of immediately and blocking.
+  Short/long airtime limits set by the host are enforced.
+- `CONF_SAVE` / `CONF_DELETE` (TNC mode) keep radio settings in NVS `rn_cfg`;
+  `CMD_RESET`; external framebuffer (the host's 64x64 picture replaces the
+  Home page); ROM write / firmware update / signature commands are accepted
+  and ignored, so RNode tools cannot rewrite this firmware.
+
+**Bluetooth for Reticulum apps (`ble.rs`)** — NOT tested, no adapter here
+- Reticulum mode advertises as `RNode XXXX` with the Nordic UART UUID in the
+  advertisement (name + Meshtastic UUID in the scan response), on its own
+  static random address. Other modes: `LunarCore`, unchanged.
+- PIN pairing with bonding (LE Secure Connections, MITM, display-only), bonds
+  in NVS (`CONFIG_BT_NIMBLE_NVS_PERSIST`). PIN on the OLED for 60 s and sent
+  to a USB host as `CMD_BT_PIN`. Menu entry "Pair Bluetooth", `AT+BTPAIR`,
+  `AT+BTUNPAIR`, `AT+BT`, `rnodeconf -p`. Security settings in the other two
+  modes are the stack defaults as before.
+- KISS stream notifications wait out a full buffer instead of dropping bytes.
+
+**MeshCore**
+- TX power is now the SX1262 level, as upstream on this board: default 10
+  (~22 dBm out), max 22 (~28 dBm; the old scale topped out ~6 dB lower). Stored
+  value converted once (prefs magic 0xC2 -> 0xC3), so output is unchanged.
+- Noise floor in radio stats (was always 0).
+- Advert cache saved to the bulk NVS partition (`mc_adverts`, at most every
+  30 min) so "share contact" works after a reboot.
+
+**Verified on the board over USB:** host tests 157 + 7 + 5 + 9; `tools/apptest.sh`
+ALL PASS; `rnodeconf --info` (Heltec LoRa32 v4, 1.86, 28 dBm), `--tnc` save
+survives reboot, `--normal` deletes, `-p` returns a PIN; RNS 1.6.2 session
+parses every statistic with no hardware errors and 3 announces went out;
+MeshCore library pass (stats, tuning, power set/limit/restore, channels, sign,
+export, CLI).
+
+**Not verified:** all Bluetooth (pairing, Columba, MeshChatX `ble://`,
+Meshtastic/MeshCore apps still connecting); Reticulum and MeshCore against a
+second node on the air; airtime-limit and queue behaviour under real load.
+`AT+BT` reports 1 paired device on a board that was never paired with this
+firmware — probably a bond left in NVS by an earlier firmware; unexplained.
 
 ## v1.4.0 — Meshtastic overhaul (2026-12-24)
 

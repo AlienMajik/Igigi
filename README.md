@@ -38,10 +38,39 @@ The OLED shows which mesh is active and how an app is attached. The **PRG**
 button drives it:
 
 - **Short press** — next page: Home, Radio, Mesh, Last message, System.
-- **Long press** — mode menu (Meshtastic / MeshCore / Reticulum / Send advert).
+- **Long press** — mode menu (Meshtastic / MeshCore / Reticulum / Send advert /
+  Pair Bluetooth).
   Short press moves, long press selects. This switches mesh without any app.
 - Incoming messages pop up for a few seconds. The screen sleeps after 5 minutes;
   any press wakes it.
+
+### Reticulum apps (Columba, MeshChatX, Sideband, `rnsd`)
+
+In Reticulum mode LunarCore presents itself as a **Heltec LoRa32 V4 RNode,
+firmware 1.86**: `rnodeconf --info` identifies it, and the host gets the same
+channel statistics, airtime limits, CSMA and battery reports a real RNode sends.
+
+- **USB:** add an `RNodeInterface` with the board's serial port (in MeshChatX:
+  Interfaces → RNode, pick the port). The board switches to Reticulum mode by
+  itself when the app opens the port.
+- **Bluetooth:** put the board in Reticulum mode first (long press → Reticulum),
+  or choose **Pair Bluetooth** in the menu, which does it for you. It then
+  advertises as **`RNode XXXX`** and must be **paired** before an app will use
+  it — Reticulum and Columba only talk to bonded devices:
+  1. Phone or computer Bluetooth settings (or Columba's RNode wizard) → pair
+     with `RNode XXXX`.
+  2. Type the six-digit PIN the OLED shows.
+  3. In the app choose the paired device (RNS config: `port = ble://RNode XXXX`).
+- `AT+BT` shows the Bluetooth name and paired count, `AT+BTPAIR` shows a PIN,
+  `AT+BTUNPAIR` forgets all paired devices. `rnodeconf -p` also starts pairing.
+- In the other two modes the board advertises as `LunarCore`, as before, on a
+  different Bluetooth address — so a phone keeps the two apart.
+
+A host can store radio settings on the board (`rnodeconf --tnc ...`); they are
+restored at boot. LunarCore's identity and firmware cannot be rewritten by
+RNode tools: `rnodeconf --autoinstall`/`--update` must not be used (see below),
+and the "device signature unverified" notice is expected for any RNode not
+signed by its vendor.
 
 ### What has been verified
 
@@ -53,8 +82,8 @@ signature-checked by an independent MeshCore decoder. Meshtastic and Reticulum
 were earlier proven over the air against stock firmware (see STATUS.md).
 
 Not yet checked: MeshCore **over the air against a stock MeshCore node**, and
-MeshCore/Meshtastic over **Bluetooth** with the v1.3.0 firmware (the dev machine
-has no Bluetooth adapter). See STATUS.md.
+anything over **Bluetooth** since v1.3.0 — including the new Reticulum pairing
+(the dev machine has no Bluetooth adapter). See STATUS.md.
 
 ### Do not use the apps' firmware updaters
 
@@ -122,7 +151,7 @@ In Meshtastic mode the board rebroadcasts other nodes' packets like any Meshtast
 
 Type `AT` commands over USB, UART or BLE NUS (`AT+HELP` lists them). `AT+MODE` shows the
 active mesh, `AT+MODE=1|2|3` selects Meshtastic / MeshCore / Reticulum, `AT+MCINFO` shows the
-MeshCore identity. The console also works between app sessions: pause a second, then type.
+MeshCore identity, `AT+RN` the Reticulum radio, `AT+BT` the Bluetooth state. The console also works between app sessions: pause a second, then type.
 
 ## License
 

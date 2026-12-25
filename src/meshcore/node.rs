@@ -295,7 +295,9 @@ pub struct Prefs {
 }
 
 pub const PREFS_BLOB_SIZE: usize = 1 + 32 + 4 + 4 + 2 + 1 + 8 + 8 + 4 + 8 + 31 + 16 + 4;
-const PREFS_MAGIC: u8 = 0xC2;
+/// 0xC3: TX power is the SX1262 level (0xC2 stored dBm at the antenna).
+pub const PREFS_MAGIC: u8 = 0xC3;
+pub const PREFS_MAGIC_V1: u8 = 0xC2;
 
 impl Prefs {
     pub fn defaults() -> Self {
@@ -306,7 +308,9 @@ impl Prefs {
             bw_hz: 62_500,
             sf: 7,
             cr: 5,
-            tx_power_dbm: 22,
+            // MeshCore's own default for this board: 10 into the
+            // amplifier is about 22 dBm at the antenna.
+            tx_power_dbm: 10,
             node_lat: 0,
             node_lon: 0,
             manual_add_contacts: 0,
@@ -493,6 +497,9 @@ pub struct MeshCore {
     pub clock_set_by_app: bool,
     /// Last raw advert per contact, for share/export ("business cards").
     advert_blobs: Vec<([u8; 32], Vec<u8>)>,
+    /// When the advert cache last changed and has not been written to
+    /// flash yet (for sharing contacts after a reboot).
+    pub advert_blobs_dirty_at: Option<u32>,
 
     // --- side effects for the main loop ---
     pub radio_dirty: bool,
@@ -585,6 +592,7 @@ impl MeshCore {
             contact_iter: None,
             clock_set_by_app: false,
             advert_blobs: Vec::new(),
+            advert_blobs_dirty_at: None,
             radio_dirty: false,
             prefs_dirty: false,
             channels_dirty: false,
@@ -802,6 +810,44 @@ impl MeshCore {
             self.advert_blobs.remove(0);
         }
         self.advert_blobs.push((*key, raw[..n].to_vec()));
+        if self.advert_blobs_dirty_at.is_none() {
+            self.advert_blobs_dirty_at = Some(self.now_ms);
+        }
+    }
+
+    /// The advert cache for flash: [key 32][len 1][advert] per entry.
+    /// These are what "share contact" sends, so keeping them lets a
+    /// contact be shared after a reboot without hearing it again first.
+    pub fn advert_blobs_blob(&self) -> Vec<u8> {
+        let mut b = Vec::new();
+        for (key, raw) in &self.advert_blobs {
+            if raw.is_empty() || raw.len() > 255 {
+                continue;
+            }
+            b.extend_from_slice(key);
+            b.push(raw.len() as u8);
+            b.extend_from_slice(raw);
+        }
+        b
+    }
+
+    pub fn load_advert_blobs(&mut self, blob: &[u8]) {
+        self.advert_blobs.clear();
+        let mut i = 0;
+        while i + 33 <= blob.len() && self.advert_blobs.len() < ADVERT_BLOB_CACHE {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&blob[i..i + 32]);
+            let n = blob[i + 32] as usize;
+            i += 33;
+            if n == 0 || i + n > blob.len() {
+                break;
+            }
+            // Only for contacts that still exist, and only well-formed.
+            if self.contacts.iter().any(|c| c.pub_key == key) && Packet::parse(&blob[i..i + n]).is_some() {
+                self.advert_blobs.push((key, blob[i..i + n].to_vec()));
+            }
+            i += n;
+        }
     }
 
     /// Drop cached ECDH secrets (after the local identity changed).

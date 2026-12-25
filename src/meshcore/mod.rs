@@ -7,10 +7,10 @@ pub mod node;
 pub mod packet;
 
 pub use companion::UsbFramer;
-pub use node::{LocalIdentity, MeshCore};
+pub use node::{LocalIdentity, MeshCore, PREFS_MAGIC, PREFS_MAGIC_V1};
 
 /// Version string reported to the MeshCore app (max 19 chars).
-pub const FIRMWARE_VERSION: &str = "v1.19.0-lunar1.3";
+pub const FIRMWARE_VERSION: &str = "v1.19.0-lunar1.5";
 
 #[cfg(test)]
 mod tests;
