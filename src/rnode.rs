@@ -1141,52 +1141,55 @@ impl RNodeHandler {
         let split = header & OTA_FLAG_SPLIT != 0;
         let payload = &data[1..];
 
+        // RNode firmware splits a packet over 254 bytes into exactly two
+        // LoRa frames, and BOTH carry the same header: sequence + FLAG_SPLIT.
+        // The second frame with a matching sequence completes the packet.
+        let mut frame = KissFrame::new(KissCommand::DataFrame as u8);
         if split {
-            // First or middle fragment.
-            if self.rx_split_seq != Some(sequence) {
+            if self.rx_split_seq == Some(sequence) && !self.rx_split_buf.is_empty() {
+                // Second half.
+                self.rx_split_seq = None;
+                let _ = self.rx_split_buf.extend_from_slice(payload);
+                for &b in &self.rx_split_buf {
+                    let _ = frame.data.push(b);
+                }
                 self.rx_split_buf.clear();
-                self.rx_split_seq = Some(sequence);
+                return Some(frame);
             }
+            // First half (or the first half of a new packet after a lost
+            // second half): keep it and wait.
+            self.rx_split_buf.clear();
+            self.rx_split_seq = Some(sequence);
             if self.rx_split_buf.extend_from_slice(payload).is_err() {
-                // Oversized reassembly -- drop the whole packet.
                 self.rx_split_buf.clear();
                 self.rx_split_seq = None;
             }
             return None;
         }
 
-        let mut frame = KissFrame::new(KissCommand::DataFrame as u8);
-        if self.rx_split_seq.take() == Some(sequence) {
-            // Final fragment of a split packet.
-            let _ = self.rx_split_buf.extend_from_slice(payload);
-            for &b in &self.rx_split_buf {
-                let _ = frame.data.push(b);
-            }
-            self.rx_split_buf.clear();
-        } else {
-            // Ordinary single-fragment packet. A dangling reassembly from a
-            // different sequence is stale -- discard it.
-            self.rx_split_buf.clear();
-            for &b in payload {
-                let _ = frame.data.push(b);
-            }
+        // Ordinary single-frame packet; a half still waiting is stale.
+        self.rx_split_seq = None;
+        self.rx_split_buf.clear();
+        for &b in payload {
+            let _ = frame.data.push(b);
         }
         Some(frame)
     }
 
     /// Build the OTA fragments for a host payload: each fragment is
-    /// [header][chunk], chunks of at most OTA_MTU bytes, one shared random
-    /// sequence, FLAG_SPLIT on every fragment except the last.
+    /// [header][chunk], chunks of at most OTA_MTU bytes. A payload that
+    /// needs two frames carries the same header -- sequence + FLAG_SPLIT --
+    /// on both, exactly as RNode firmware sends it.
     pub fn make_ota_fragments(
         &mut self,
         data: &[u8],
     ) -> heapless::Vec<heapless::Vec<u8, 255>, OTA_MAX_FRAGMENTS> {
         let mut fragments = heapless::Vec::new();
         let sequence = (self.next_random() as u8) & 0xF0;
-        let mut chunks = data.chunks(OTA_MTU).peekable();
-        while let Some(chunk) = chunks.next() {
+        let flags = if data.len() > OTA_MTU { OTA_FLAG_SPLIT } else { 0 };
+        // Two frames at most (508 bytes), as in RNode firmware.
+        for chunk in data.chunks(OTA_MTU).take(2) {
             let mut frag = heapless::Vec::new();
-            let flags = if chunks.peek().is_some() { OTA_FLAG_SPLIT } else { 0 };
             let _ = frag.push(sequence | flags);
             if frag.extend_from_slice(chunk).is_err() {
                 break;

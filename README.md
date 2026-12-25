@@ -81,8 +81,10 @@ no reset. MeshCore packets produced by LunarCore are also decoded and
 signature-checked by an independent MeshCore decoder. Meshtastic and Reticulum
 were earlier proven over the air against stock firmware (see STATUS.md).
 
-Not yet checked: MeshCore **over the air against a stock MeshCore node**, and
-anything over **Bluetooth** since v1.3.0 — including the new Reticulum pairing
+All three have also been proven over the air against stock firmware on a
+second V4: Meshtastic 2.7.26, MeshCore companion 1.19.0 and RNode 1.86.
+
+Not yet checked: anything over **Bluetooth** since v1.3.0 — including the new Reticulum pairing
 (the dev machine has no Bluetooth adapter). See STATUS.md.
 
 ### Do not use the apps' firmware updaters

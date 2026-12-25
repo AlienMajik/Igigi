@@ -1,6 +1,42 @@
 # LunarCore — Working State & TODO
 
-Snapshot: 2026-12-24. Firmware **v1.5.0**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
+Snapshot: 2026-12-24. Firmware **v1.5.1**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
+
+## v1.5.1 — on-air proof against stock MeshCore and a real RNode (2026-12-24)
+
+The second V4 was flashed in turn with stock MeshCore companion 1.19.0 and
+stock RNode firmware 1.86 (provisioned with `rnodeconf -r`), then restored to
+stock Meshtastic 2.7.26.
+
+**MeshCore vs stock 1.19.0 — all pass, no changes needed:** zero-hop adverts
+create the contact on both sides; four direct messages (two each way)
+delivered and acked, path learned after the first; private-channel message
+each way.
+
+**Reticulum vs RNode 1.86 — three bugs found and fixed:**
+- *Split packets.* RNode puts the same header (sequence + split flag) on both
+  halves of a packet over 254 bytes. LunarCore set the flag only on the first
+  and expected the same when receiving, so anything over 254 bytes was lost in
+  both directions (links came up, then larger packets and transfers failed).
+- *Signal reports.* RSSI and SNR go to the host before the packet, not after
+  (Reticulum attaches them to the packet that follows).
+- *First handshake after a detached host.* A packet received while nobody was
+  reading the USB port was cut off in the 64-byte FIFO; the next host got that
+  half frame in front of its detect reply and RNS reported "Could not detect
+  device" (it retried 5 s later). Now: nothing is delivered while the host has
+  the radio off; the short RSSI/SNR frames double as a check that the host is
+  reading before a packet is written (`serialio::usb_write_probe`); a write
+  to a host that just spoke waits for FIFO space; a frame delimiter precedes
+  every detect reply.
+
+After the fixes, LunarCore (RNS client) against the real RNode (RNS server),
+914.875 MHz SF8/125 kHz: announces heard both ways, link established, 20 /
+200 / 380-byte packets proven and echoed intact, 3000-byte resource transfer
+completed; raw frames of 100-508 bytes 3/3 each way; six of six reconnects
+after an abandoned session.
+
+Still not verified: all Bluetooth; range/radiated power (boards were inches
+apart, RSSI around -10 dBm).
 
 ## v1.5.0 — Reticulum as a full RNode, Bluetooth pairing, MeshCore parity (2026-12-24)
 
@@ -55,8 +91,8 @@ MeshCore library pass (stats, tuning, power set/limit/restore, channels, sign,
 export, CLI).
 
 **Not verified:** all Bluetooth (pairing, Columba, MeshChatX `ble://`,
-Meshtastic/MeshCore apps still connecting); Reticulum and MeshCore against a
-second node on the air; airtime-limit and queue behaviour under real load.
+Meshtastic/MeshCore apps still connecting); airtime-limit and queue behaviour
+under real load. (On-air checks followed in v1.5.1, above.)
 `AT+BT` reports 1 paired device on a board that was never paired with this
 firmware — probably a bond left in NVS by an earlier firmware; unexplained.
 

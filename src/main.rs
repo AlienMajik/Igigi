@@ -65,7 +65,7 @@ pub enum DecryptResult {
     },
 }
 
-const FIRMWARE_VERSION: &str = "LunarCore v1.5.0";
+const FIRMWARE_VERSION: &str = "LunarCore v1.5.1";
 const BAUD_RATE: u32 = 115200;
 const RX_BUFFER_SIZE: usize = 512;
 const DEFAULT_FREQUENCY: u32 = 915_000_000;
@@ -2044,6 +2044,12 @@ where
     #[inline(never)]
     fn handle_rnode_frame(&mut self, frame: &KissFrame, uart: &SerialIo) {
         self.rnode.set_now(millis());
+        if frame.command == rnode::RNodeCommand::Detect as u8 {
+            // A new host session. If an earlier host stopped reading
+            // mid-frame, that half frame is still in the pipe and would
+            // swallow this reply: an extra frame delimiter ends it first.
+            let _ = uart.write(&[0xC0]);
+        }
         if let Some(response) = self.rnode.process_frame(frame) {
             let encoded = response.encode();
             let _ = uart.write(&encoded);
@@ -2494,19 +2500,28 @@ where
                 relay_raw
             }
             Mode::Reticulum => {
-                // Packet first as CMD_DATA, then RSSI/SNR as their own stat frames --
-                // that is how RNode firmware reports them and what RNS parses.
+                // RSSI and SNR first, then the packet: that is the order
+                // RNode firmware reports them in, and Reticulum attaches the
+                // readings to the packet that follows.
                 // process_lora_packet strips the RNode OTA header and returns
                 // None while a split packet is still being reassembled.
                 self.rnode.note_rx(millis(), data.len());
-                if self.serial_protocol == Protocol::RNode {
+                // Only while the host has the radio switched on: RNode
+                // firmware is silent otherwise.
+                if self.serial_protocol == Protocol::RNode && self.rnode.is_online() {
                     if let Some(frame) = self.rnode.process_lora_packet(data, rssi, snr) {
-                        let _ = uart.write(&frame.encode());
+                        let mut stats: Vec<u8, 16> = Vec::new();
                         if let Some(f) = self.rnode.rssi_frame() {
-                            let _ = uart.write(&f.encode());
+                            let _ = stats.extend_from_slice(&f.encode());
                         }
                         if let Some(f) = self.rnode.snr_frame() {
-                            let _ = uart.write(&f.encode());
+                            let _ = stats.extend_from_slice(&f.encode());
+                        }
+                        // The two short frames also tell us whether anyone
+                        // is reading; a packet is not written to a host
+                        // that has gone away.
+                        if uart.write_probe(&stats) {
+                            let _ = uart.write(&frame.encode());
                         }
                     }
                 }

@@ -119,36 +119,94 @@ pub fn usb_read(buf: &mut [u8]) -> usize {
     }
 }
 
-/// Write bytes to the USB-C port (EP1 TX FIFO), polled. Waits briefly for
-/// FIFO space; drops the remainder if the host stops draining (never stalls
-/// the main loop).
+/// Set when the host stopped taking data; cleared when it takes some again.
+static USB_HOST_STALLED: AtomicBool = AtomicBool::new(false);
+
+/// Write bytes to the USB-C port (EP1 TX FIFO), polled.
+///
+/// A host that has gone away must never stall the main loop, and one that
+/// has just spoken must not lose the answer:
+/// - If the host sent something within the last 1.5 s it is alive and
+///   reading, so a full FIFO (often stale output from before it attached)
+///   is waited out, up to 250 ms.
+/// - Otherwise a full FIFO gets one short wait; after that the host counts
+///   as stalled and whole writes are dropped at once until it drains.
 pub fn usb_write(data: &[u8]) -> usize {
     #[cfg(target_arch = "xtensa")]
     {
-        let mut written = 0;
-        unsafe {
-            for &b in data {
-                let mut spins = 0u32;
-                while (core::ptr::read_volatile(USJ_EP1_CONF_REG) & USJ_IN_EP_DATA_FREE) == 0 {
-                    spins += 1;
-                    if spins > 50_000 {
-                        // Host not draining: flush what we have and give up.
-                        core::ptr::write_volatile(USJ_EP1_CONF_REG, USJ_WR_DONE);
-                        return written;
-                    }
-                }
-                core::ptr::write_volatile(USJ_EP1_REG, b as u32);
-                written += 1;
+        let free = || unsafe { (core::ptr::read_volatile(USJ_EP1_CONF_REG) & USJ_IN_EP_DATA_FREE) != 0 };
+        let kick = || unsafe { core::ptr::write_volatile(USJ_EP1_CONF_REG, USJ_WR_DONE) };
+        let last_rx = LAST_USB_RX_MS.load(Ordering::Relaxed);
+        let host_talking = last_rx != 0 && now_ms().wrapping_sub(last_rx) < 1_500;
+        if !free() {
+            if USB_HOST_STALLED.load(Ordering::Relaxed) && !host_talking {
+                return 0;
             }
-            // Signal the peripheral to send the (possibly partial) packet.
-            core::ptr::write_volatile(USJ_EP1_CONF_REG, USJ_WR_DONE);
+            kick();
         }
+        let start = now_ms();
+        let mut written = 0;
+        for &b in data {
+            let mut spins = 0u32;
+            while !free() {
+                spins += 1;
+                let give_up = if host_talking {
+                    now_ms().wrapping_sub(start) > 250
+                } else {
+                    spins > 50_000
+                };
+                if give_up {
+                    kick();
+                    USB_HOST_STALLED.store(true, Ordering::Relaxed);
+                    return written;
+                }
+            }
+            unsafe { core::ptr::write_volatile(USJ_EP1_REG, b as u32) };
+            written += 1;
+        }
+        // Signal the peripheral to send the (possibly partial) packet.
+        kick();
+        USB_HOST_STALLED.store(false, Ordering::Relaxed);
         written
     }
     #[cfg(not(target_arch = "xtensa"))]
     {
         let _ = data;
         0
+    }
+}
+
+// Interrupt status registers: bit 3 = "serial IN endpoint is empty", set
+// each time the host takes what was queued for it (TRM chapter 30).
+const USJ_INT_RAW_REG: *mut u32 = (esp_idf_sys::DR_REG_USB_SERIAL_JTAG_BASE + 0x08) as *mut u32;
+const USJ_INT_CLR_REG: *mut u32 = (esp_idf_sys::DR_REG_USB_SERIAL_JTAG_BASE + 0x14) as *mut u32;
+const USJ_SERIAL_IN_EMPTY: u32 = 1 << 3;
+
+/// Write a small, complete frame and report whether the host actually took
+/// it. A program that has the port open takes data within a millisecond;
+/// if nothing happens in 40 ms nobody is reading, and a long frame written
+/// now would be cut off part-way and corrupt the next session's stream.
+pub fn usb_write_probe(data: &[u8]) -> bool {
+    #[cfg(target_arch = "xtensa")]
+    unsafe {
+        core::ptr::write_volatile(USJ_INT_CLR_REG, USJ_SERIAL_IN_EMPTY);
+        if usb_write(data) < data.len() {
+            return false;
+        }
+        let start = now_ms();
+        while now_ms().wrapping_sub(start) < 40 {
+            if core::ptr::read_volatile(USJ_INT_RAW_REG) & USJ_SERIAL_IN_EMPTY != 0 {
+                USB_HOST_STALLED.store(false, Ordering::Relaxed);
+                return true;
+            }
+        }
+        USB_HOST_STALLED.store(true, Ordering::Relaxed);
+        false
+    }
+    #[cfg(not(target_arch = "xtensa"))]
+    {
+        let _ = data;
+        false
     }
 }
 
@@ -193,6 +251,15 @@ impl<'d> SerialIo<'d> {
                 let _ = buf.extend_from_slice(&data[..n]);
                 n
             }
+        }
+    }
+
+    /// Write a short complete frame and say whether the other end is
+    /// taking data (only the USB port can tell; other streams say yes).
+    pub fn write_probe(&self, data: &[u8]) -> bool {
+        match self.active.get() {
+            SerialSource::UsbJtag => usb_write_probe(data),
+            _ => self.write(data) == data.len(),
         }
     }
 

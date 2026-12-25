@@ -142,13 +142,33 @@ fn ota_split_packet_fragments_and_reassembles() {
     assert!(frags.iter().all(|f| f.len() <= 255));
     let seq = frags[0][0] & 0xF0;
     assert_eq!(frags[0][0], seq | OTA_FLAG_SPLIT, "first fragment: split flag set");
-    assert_eq!(frags[1][0], seq, "last fragment: same seq, flag clear");
+    // RNode firmware writes the very same header on the second frame.
+    assert_eq!(frags[1][0], seq | OTA_FLAG_SPLIT, "second fragment: identical header");
+    assert_eq!(frags[0].len(), 255);
+    assert_eq!(frags[1].len(), 1 + 500 - 254);
 
     let mut rx = RNodeHandler::new();
     assert!(rx.process_lora_packet(&frags[0], -40, 5).is_none(), "buffering");
     let frame = rx.process_lora_packet(&frags[1], -40, 5).expect("complete");
     assert_eq!(frame.data.len(), 500);
     assert_eq!(&frame.data[..], &payload[..]);
+}
+
+#[test]
+fn ota_lost_second_half_does_not_poison_the_next_split_packet() {
+    let mut rx = RNodeHandler::new();
+    // First half of packet A arrives, its second half is lost...
+    let mut a1 = vec![0xA1u8];
+    a1.extend(std::iter::repeat(0xAA).take(254));
+    assert!(rx.process_lora_packet(&a1, -40, 5).is_none());
+    // ...then both halves of packet B (another sequence) arrive.
+    let mut b1 = vec![0x31u8];
+    b1.extend(std::iter::repeat(0xBB).take(254));
+    assert!(rx.process_lora_packet(&b1, -40, 5).is_none());
+    let frame = rx.process_lora_packet(&[0x31, 1, 2, 3], -40, 5).expect("B complete");
+    assert_eq!(frame.data.len(), 257);
+    assert!(frame.data[..254].iter().all(|&b| b == 0xBB));
+    assert_eq!(&frame.data[254..], &[1, 2, 3]);
 }
 
 #[test]
