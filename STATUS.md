@@ -1,6 +1,19 @@
 # Igigi (formerly LunarCore) — Working State & TODO
 
-Snapshot: 2026-12-28. Firmware **v1.6.0**, runs on Heltec WiFi LoRa 32 **V4**.
+Snapshot: 2026-12-28. Firmware **v1.6.1**, runs on Heltec WiFi LoRa 32 **V4**.
+
+## v1.6.1 — MeshCore contacts and adverts (2026-12-28)
+
+- **Contact list lost**: it was a blob in the 24 kB `nvs` partition, and NVS
+  needs room for old and new copy together, so saving failed silently from
+  about 50-70 contacts (reproduced: 92 before a restart, 71 after). Now in the
+  `mtnodes` partition (`save_mc_contacts`), old copy migrated and erased; a
+  failed save is logged. Verified on the board: 153 of 160 survive a restart.
+- **Zero-hop advert** 3-6 s after entering MeshCore mode or booting in it, and
+  one answer per new chat contact heard with no hops (`schedule_local_advert`),
+  at least 10 s apart. Upstream does not do this. Without it, a board that
+  missed the other's advert cannot read its messages: the sender sees "failed".
+- **License** is GPL-3.0; upstream MIT notices in `THIRD-PARTY-NOTICES.md`.
 
 ## v1.6.0 — Igigi: battery, power off, LED, boot animation (2026-12-28)
 

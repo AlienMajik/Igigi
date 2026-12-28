@@ -38,6 +38,9 @@ const MAX_SEARCH_RESULTS: usize = 8;
 const MAX_OUT_FRAMES: usize = 400;
 const ADVERT_BLOB_CACHE: usize = 24;
 
+/// Shortest time between two unprompted adverts.
+const AUTO_ADVERT_MIN_GAP_MS: u32 = 10_000;
+
 pub const ADV_TYPE_NONE: u8 = 0;
 pub const ADV_TYPE_CHAT: u8 = 1;
 pub const ADV_TYPE_REPEATER: u8 = 2;
@@ -495,6 +498,9 @@ pub struct MeshCore {
     pub(super) contact_iter: Option<(usize, u32, u32)>,
     /// The app has given us wall-clock time this boot.
     pub clock_set_by_app: bool,
+    /// When to send the next unprompted zero-hop advert, if one is due.
+    auto_advert_due: Option<u32>,
+    auto_advert_last: Option<u32>,
     /// Last raw advert per contact, for share/export ("business cards").
     advert_blobs: Vec<([u8; 32], Vec<u8>)>,
     /// When the advert cache last changed and has not been written to
@@ -591,6 +597,8 @@ impl MeshCore {
             sign_data: None,
             contact_iter: None,
             clock_set_by_app: false,
+            auto_advert_due: None,
+            auto_advert_last: None,
             advert_blobs: Vec::new(),
             advert_blobs_dirty_at: None,
             radio_dirty: false,
@@ -1061,6 +1069,7 @@ impl MeshCore {
 
     /// Next frame that is due for transmission, highest priority first.
     pub fn poll_tx(&mut self, now_ms: u32) -> Option<Vec<u8>> {
+        self.service_auto_advert(now_ms);
         self.now_ms = now_ms;
         let mut best: Option<usize> = None;
         for (i, o) in self.outbound.iter().enumerate() {
@@ -1103,6 +1112,7 @@ impl MeshCore {
     /// Drop everything queued for the air (used when leaving MeshCore mode).
     pub fn clear_outbound(&mut self) {
         self.outbound.clear();
+        self.auto_advert_due = None;
     }
 
     fn flood_priority(pkt: &Packet) -> u8 {
@@ -1235,6 +1245,34 @@ impl MeshCore {
     }
 
     /// Broadcast our advert (flood = across the mesh, else neighbours only).
+    /// Plan one zero-hop advert a few seconds from now, so boards in direct
+    /// range learn about this one without anybody pressing a button. (Not in
+    /// upstream.) Repeaters do not pass zero-hop packets on. The delay is
+    /// random because two boards are often switched on together.
+    pub fn schedule_local_advert(&mut self, now_ms: u32) {
+        if self.auto_advert_due.is_some() {
+            return;
+        }
+        let mut due = now_ms.wrapping_add(3_000 + self.rand_u32() % 3_000);
+        if let Some(last) = self.auto_advert_last {
+            let earliest = last.wrapping_add(AUTO_ADVERT_MIN_GAP_MS);
+            if now_ms.wrapping_sub(last) < AUTO_ADVERT_MIN_GAP_MS && (earliest.wrapping_sub(due) as i32) > 0 {
+                due = earliest;
+            }
+        }
+        self.auto_advert_due = Some(due);
+    }
+
+    fn service_auto_advert(&mut self, now_ms: u32) {
+        if let Some(due) = self.auto_advert_due {
+            if (now_ms.wrapping_sub(due) as i32) >= 0 {
+                self.auto_advert_due = None;
+                self.auto_advert_last = Some(now_ms);
+                self.send_self_advert(false, now_ms);
+            }
+        }
+    }
+
     pub fn send_self_advert(&mut self, flood: bool, now_ms: u32) -> bool {
         self.now_ms = now_ms;
         let pkt = self.create_self_advert();
@@ -2413,9 +2451,15 @@ impl MeshCore {
         let c = self.contacts[idx].clone();
         // Upstream reports auto-added contacts with PUSH_CODE_ADVERT (the app
         // then re-syncs its contact list); NEW_ADVERT is for manual-add mode.
-        let _ = is_new;
         self.on_discovered_contact(&c, false, pkt);
         self.mark_contacts_dirty();
+        // A person's board we did not know, in direct range: it may have come
+        // up after our own advert. Without us as a contact it cannot read our
+        // messages, so introduce ourselves, once per new contact.
+        if is_new && typ == ADV_TYPE_CHAT && pkt.path_hash_count() == 0 {
+            let now_ms = self.now_ms;
+            self.schedule_local_advert(now_ms);
+        }
     }
 
     fn on_discovered_contact(&mut self, c: &Contact, is_new: bool, pkt: &Packet) {

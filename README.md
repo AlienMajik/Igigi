@@ -23,7 +23,7 @@ one network it does not hear the other two.
 - **Attach the LoRa antenna before powering the board.** Transmitting without one
   can damage the radio.
 - **Outside the US, set your region before you use it.** A new board starts on US
-  frequencies, and in Meshtastic mode it transmits by itself. See [First start](#first-start).
+  frequencies, and in Meshtastic and MeshCore mode it transmits by itself. See [First start](#first-start).
 - **Installing erases the firmware and settings already on the board**, including a
   Meshtastic or MeshCore identity. Export what you want to keep from its app first.
 - You need a USB-C cable that carries data, not a charge-only one.
@@ -73,6 +73,8 @@ A new board starts in Meshtastic mode with the US region.
   NP_865, BR_902. 433 MHz regions are not possible on this hardware.
 - **MeshCore:** starts on 910.525 MHz, SF7, 62.5 kHz. Set the radio preset your local
   network uses in the app.
+  The board sends a short-range advert when it enters MeshCore mode, so set your region's
+  frequency before leaving it running there.
 - **Reticulum:** the app sets the radio. Every node must use the same frequency,
   bandwidth, spreading factor and coding rate.
 
@@ -174,7 +176,7 @@ a full erase.
 | App cannot find it over Bluetooth | Close other apps that may hold the connection; look for the name in the table above; forget the old entry on the phone |
 | Reticulum app does not list it | Choose *Pair Bluetooth* in the menu and pair first |
 | No other nodes | Same region and preset as your neighbours? Is the right network on screen? |
-| MeshCore message fails | Both boards must have each other as a contact. Send an advert from **both** (menu → *Send advert*, or in the app), then try again |
+| MeshCore message fails | Both boards must have each other as a contact. Igigi boards in direct range do this by themselves within about 20 seconds. Otherwise send an advert from **both** (menu → *Send advert*, or in the app), then try again |
 | Meshtastic message fails | Pick the right node: a reinstalled board gets a new ID and its old entry stays in the list. Check that both boards use the same region, preset and channel, then resend |
 | Reticulum error count climbs | Settings differ from the other nodes, or there is interference |
 | Linux: port busy or odd behaviour | ModemManager is probing it, see below |

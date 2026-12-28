@@ -560,3 +560,58 @@ fn dump_vectors() {
     send_dm(&mut s, b"direct hello");
     grab(&mut s, "dm");
 }
+
+/// Board A switches to MeshCore while B is still on another network, so B
+/// misses A's advert. B's own advert must be enough for both to end up with
+/// each other as contacts, after which the air goes quiet again.
+#[test]
+fn boards_find_each_other_without_a_button() {
+    let mut s = Sim::new();
+    s.a.schedule_local_advert(s.now);
+    let mut sent = 0;
+    for _ in 0..700 {
+        s.now += 10;
+        while s.a.poll_tx(s.now).is_some() {
+            sent += 1;
+        }
+    }
+    assert_eq!(sent, 1, "one advert after switching");
+    assert_eq!(s.b.num_contacts(), 0);
+
+    s.b.schedule_local_advert(s.now);
+    // B's advert, A's answer, and B's answer to that (B cannot tell whether A
+    // heard its first one). Then nobody is new any more.
+    assert_eq!(s.run(60_000), 3);
+    assert_eq!(s.a.num_contacts(), 1);
+    assert_eq!(s.b.num_contacts(), 1);
+    assert_eq!(s.run(600_000), 0);
+}
+
+/// Leaving MeshCore cancels a planned advert, and only direct neighbours are
+/// answered.
+#[test]
+fn auto_advert_is_cancelled_and_stays_local() {
+    let mut s = Sim::new();
+    s.a.schedule_local_advert(s.now);
+    s.a.clear_outbound();
+    assert_eq!(s.run(20_000), 0);
+
+    // The same advert, but relayed by one repeater on the way.
+    let mut p = s.b.create_self_advert();
+    p.set_route_type(ROUTE_FLOOD);
+    p.set_path_hash_size_and_count(1, 1);
+    p.path[0] = 0x55;
+    let mut raw = [0u8; MAX_TRANS_UNIT];
+    let n = p.write_to(&mut raw);
+    s.a.on_radio_rx(&raw[..n], 20, -60, s.now);
+    assert_eq!(s.a.num_contacts(), 1);
+    let mut autos = 0;
+    for _ in 0..3000 {
+        s.now += 10;
+        while let Some(r) = s.a.poll_tx(s.now) {
+            let q = Packet::parse(&r).unwrap();
+            autos += (q.payload_type() == TYPE_ADVERT && !q.is_route_flood()) as u32;
+        }
+    }
+    assert_eq!(autos, 0);
+}

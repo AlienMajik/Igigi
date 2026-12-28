@@ -65,7 +65,7 @@ pub enum DecryptResult {
     },
 }
 
-const FIRMWARE_VERSION: &str = "Igigi v1.6.0";
+const FIRMWARE_VERSION: &str = "Igigi v1.6.1";
 const BAUD_RATE: u32 = 115200;
 const RX_BUFFER_SIZE: usize = 512;
 const DEFAULT_FREQUENCY: u32 = 915_000_000;
@@ -746,7 +746,7 @@ where
         if let Some(b) = nvs::get_blob(NVS_KEY_MC_CHANNELS) {
             mc.load_channels(&b);
         }
-        if let Some(b) = nvs::get_blob(NVS_KEY_MC_CONTACTS) {
+        if let Some(b) = nvs::get_bulk_blob(NVS_KEY_MC_CONTACTS).or_else(|| nvs::get_blob(NVS_KEY_MC_CONTACTS)) {
             mc.load_contacts(&b);
         }
         if let Some(b) = nvs::get_bulk_blob(NVS_KEY_MC_ADVERTS) {
@@ -918,6 +918,8 @@ where
                 // ask who else is here.
                 self.mt_next_nodeinfo = millis().wrapping_add(4_000);
                 self.mt_ask_replies = true;
+            } else if mode == Mode::MeshCore {
+                self.meshcore.schedule_local_advert(millis());
             }
         }
         self.apply_radio_config();
@@ -1986,7 +1988,7 @@ where
         if let Some(t) = self.meshcore.contacts_dirty_at {
             if now.wrapping_sub(t) > meshcore::node::LAZY_CONTACTS_WRITE_DELAY {
                 self.meshcore.contacts_dirty_at = None;
-                nvs::set_blob(NVS_KEY_MC_CONTACTS, &self.meshcore.contacts_blob());
+                self.save_mc_contacts();
             }
         }
         if let Some(t) = self.meshcore.advert_blobs_dirty_at {
@@ -2006,12 +2008,13 @@ where
                 nvs::erase_key(k);
             }
             nvs::set_bulk_blob(NVS_KEY_MC_ADVERTS, &[]);
+            nvs::set_bulk_blob(NVS_KEY_MC_CONTACTS, &[]);
             FreeRtos::delay_ms(300);
             unsafe { esp_idf_sys::esp_restart() };
         }
         if self.meshcore.reboot_requested {
             if self.meshcore.contacts_dirty_at.is_some() {
-                nvs::set_blob(NVS_KEY_MC_CONTACTS, &self.meshcore.contacts_blob());
+                self.save_mc_contacts();
             }
             nvs::set_blob(NVS_KEY_MC_PREFS, &self.meshcore.prefs_blob());
             if self.meshcore.advert_blobs_dirty_at.is_some() {
@@ -2632,6 +2635,19 @@ where
         self.mt_nodes_saved_at = now;
     }
 
+    /// The contact list goes in the big partition: a full one is 24 kB, and
+    /// NVS needs room for the old and the new copy at once. Up to v1.6.0 it
+    /// was in the 24 kB settings partition, where saving failed from roughly
+    /// 50 contacts on. That old copy is removed once the new one is safe.
+    fn save_mc_contacts(&mut self) {
+        let blob = self.meshcore.contacts_blob();
+        if nvs::set_bulk_blob(NVS_KEY_MC_CONTACTS, &blob) {
+            nvs::erase_key(NVS_KEY_MC_CONTACTS);
+        } else if !nvs::set_blob(NVS_KEY_MC_CONTACTS, &blob) {
+            log::warn!("[MeshCore] contact list save failed ({} bytes)", blob.len());
+        }
+    }
+
     /// Write everything that is normally saved lazily.
     fn save_all(&mut self, now: u32) {
         nvs::set_blob(NVS_KEY_MT_CFG, &self.meshtastic.settings.to_blob());
@@ -2646,7 +2662,7 @@ where
             nvs::set_blob(NVS_KEY_MC_CHANNELS, &self.meshcore.channels_blob());
         }
         if self.meshcore.contacts_dirty_at.is_some() {
-            nvs::set_blob(NVS_KEY_MC_CONTACTS, &self.meshcore.contacts_blob());
+            self.save_mc_contacts();
         }
         if self.meshcore.advert_blobs_dirty_at.is_some() {
             nvs::set_bulk_blob(NVS_KEY_MC_ADVERTS, &self.meshcore.advert_blobs_blob());
@@ -3456,6 +3472,9 @@ fn run_lunarcore() -> ! {
     // Come up in the mode that was last used, already listening on its
     // channel, so the board is useful before (and without) any app.
     lunarcore.apply_radio_config();
+    if lunarcore.mode == Mode::MeshCore {
+        lunarcore.meshcore.schedule_local_advert(millis());
+    }
     lunarcore.mode_changed = true;
     log::info!("========================================");
     log::info!(" Mode: {} (last used)", lunarcore.mode.title());
