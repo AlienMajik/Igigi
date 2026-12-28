@@ -44,6 +44,8 @@ jobs:
       - name: Build release
         run: |
           . $HOME/export-esp.sh
+          # ESP-IDF wants an absolute path to the partition table
+          sed -i "s|FILENAME=.*|FILENAME=\"$PWD/partitions.csv\"|" sdkconfig.defaults
           cargo build --target xtensa-esp32s3-espidf --release
 
       - name: Create merged firmware binary

@@ -125,6 +125,8 @@ esptool.py --chip esp32s3 -p /dev/ttyACM0 write_flash 0x0 igigi-esp32s3.bin
 ```bash
 espup install
 . ~/export-esp.sh
+# ESP-IDF wants an absolute path to the partition table; set it once per checkout
+sed -i "s|FILENAME=.*|FILENAME=\"$PWD/partitions.csv\"|" sdkconfig.defaults
 cargo build --release
 espflash flash --partition-table partitions.csv --after watchdog-reset target/xtensa-esp32s3-espidf/release/igigi
 ```

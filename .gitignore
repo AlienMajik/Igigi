@@ -28,3 +28,10 @@ tools/mtenv/
 
 # host test environments
 /tools/testenv/
+
+# Reticulum test state holds private keys
+/tools/*/storage/
+
+# Stock firmware kept locally for tests (download from the projects' releases)
+/Meshtastic firmware/
+/RNode firmware/
