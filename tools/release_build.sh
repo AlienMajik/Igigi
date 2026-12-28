@@ -43,6 +43,7 @@ build)
     pack --merge --skip-padding "$ELF" "dist/igigi-v$V-heltec-v4-install.bin"
     # The app alone, for 0x10000. Leaves identity and settings in place.
     pack "$ELF" "dist/igigi-v$V-heltec-v4-update.bin"
+    cp LICENSE THIRD-PARTY-NOTICES.md dist/
     (cd dist && sha256sum ./*.bin | sed 's|\./||' > SHA256SUMS.txt)
     python3 - "$V" <<'P'
 import sys

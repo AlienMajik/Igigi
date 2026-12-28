@@ -174,6 +174,8 @@ a full erase.
 | App cannot find it over Bluetooth | Close other apps that may hold the connection; look for the name in the table above; forget the old entry on the phone |
 | Reticulum app does not list it | Choose *Pair Bluetooth* in the menu and pair first |
 | No other nodes | Same region and preset as your neighbours? Is the right network on screen? |
+| MeshCore message fails | Both boards must have each other as a contact. Send an advert from **both** (menu → *Send advert*, or in the app), then try again |
+| Meshtastic message fails | Pick the right node: a reinstalled board gets a new ID and its old entry stays in the list. Check that both boards use the same region, preset and channel, then resend |
 | Reticulum error count climbs | Settings differ from the other nodes, or there is interference |
 | Linux: port busy or odd behaviour | ModemManager is probing it, see below |
 
@@ -263,11 +265,18 @@ builds and publishes it.
 
 ## Credits and license
 
-Igigi is MIT licensed (see `LICENSE`). It is based on
-[LunarCore](https://github.com/STCisGOOD/lunarcore) (MIT, Copyright (c) 2026).
-The MeshCore node is a port of
-[MeshCore](https://github.com/meshcore-dev/MeshCore) (MIT, Copyright (c) 2025
-Scott Powell / rippleradios.com). Behaviour of Meshtastic and RNode firmware
-(both GPL-3.0) was matched by reading their sources.
+Igigi is free software under the **GNU General Public License, version 3** (see
+`LICENSE`). You may use, change, share and sell it, including on boards. If you pass it on,
+in a download or on a device, you must offer the matching source code under the same license.
+It comes with no warranty.
+
+- Based on [LunarCore](https://github.com/STCisGOOD/lunarcore) (MIT, Copyright (c) 2026)
+- The MeshCore node is a port of [MeshCore](https://github.com/meshcore-dev/MeshCore)
+  (MIT, Copyright (c) 2025 Scott Powell / rippleradios.com)
+- Behaviour of [Meshtastic](https://github.com/meshtastic/firmware) and
+  [RNode](https://github.com/markqvist/RNode_Firmware) firmware (both GPL-3.0) was matched
+  by reading their sources
+
+The MIT notices are in `THIRD-PARTY-NOTICES.md`.
 
 Not affiliated with or endorsed by Meshtastic, MeshCore or Reticulum.
