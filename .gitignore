@@ -35,3 +35,6 @@ tools/mtenv/
 # Stock firmware kept locally for tests (download from the projects' releases)
 /Meshtastic firmware/
 /RNode firmware/
+
+# release files from tools/release_build.sh
+/dist/

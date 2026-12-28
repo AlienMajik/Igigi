@@ -5,7 +5,7 @@ edition = "2021"
 authors = ["Yours App Team"]
 description = "Igigi - Unified mesh firmware supporting MeshCore, Meshtastic, and RNode/Reticulum protocols"
 license = "MIT"
-repository = "https://github.com/anthropics/lunarcore"
+repository = "https://github.com/AlienMajik/Igigi"
 readme = "README.md"
 build = "build.rs"                  # ← CRITICAL FIX (this was missing)
 

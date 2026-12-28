@@ -1,59 +1,105 @@
 # Igigi
 
-Multi-protocol mesh firmware for the Heltec WiFi LoRa 32 **V4** (ESP32-S3 + SX1262 + RF front-end module).
+One firmware, three mesh networks: **Meshtastic**, **MeshCore** and
+**Reticulum (RNode)** on the Heltec WiFi LoRa 32 **V4**. Open an app and connect;
+the board notices which one it is and switches to that network by itself.
 
+- Works with the normal Meshtastic, MeshCore and Reticulum apps, over USB or Bluetooth
+- Remembers the last network and keeps running it with no app attached
+- Battery percentage on every page, power off from the menu, LED dark when idle
 
-## Power
+**It runs one network at a time.** It does not bridge them, and while it is on
+one network it does not hear the other two.
 
-- **Off:** hold PRG for the menu, short-press down to *Power off*, hold to
-  select. **On:** press RST.
-- The battery percentage is at the top right of every page; a bolt means a
-  computer is connected on USB. `PWR` means no battery is fitted.
-- The LED stays dark apart from a short blip per packet.
+[Install](#install) · [First start](#first-start) · [Connect an app](#connect-an-app) ·
+[Screen and button](#screen-and-button) · [Updating](#updating) ·
+[Problems](#troubleshooting) · [Limits](#what-is-tested-and-what-is-not) ·
+[Build](#build-from-source)
 
-## Protocols
+## Before you start
 
-- MeshCore
-- Meshtastic
-- RNode/KISS (Reticulum)
+- **Board: Heltec WiFi LoRa 32 V4 only** (V4.2 and V4.3, 863-928 MHz). Do not flash a V3, a
+  T3-S3 or any other board: the pins, flash size and radio amplifier differ.
+- **Attach the LoRa antenna before powering the board.** Transmitting without one
+  can damage the radio.
+- **Outside the US, set your region before you use it.** A new board starts on US
+  frequencies, and in Meshtastic mode it transmits by itself. See [First start](#first-start).
+- **Installing erases the firmware and settings already on the board**, including a
+  Meshtastic or MeshCore identity. Export what you want to keep from its app first.
+- You need a USB-C cable that carries data, not a charge-only one.
 
-The board runs **one mesh at a time** and remembers which. It boots straight
-back into the last one used, already listening, with no app attached.
+## Install
 
-**Switching is automatic.** Open an app and connect — the firmware recognises
-which app is talking and retunes the radio for it at once. There is no timeout
-to wait for and no reset: close Meshtastic, open MeshCore, and it follows.
+Download `igigi-vX.Y.Z-heltec-v4-install.bin` from the
+[latest release](https://github.com/AlienMajik/Igigi/releases/latest).
 
-| Transport | How the app is recognised |
-|---|---|
-| USB-C (native USB-Serial-JTAG) | The app's opening bytes: Meshtastic `94 C3`, MeshCore companion `<` + length, RNode KISS detect `C0 08 73 C0`, or `AT` |
-| Header UART (GPIO43/44, 115200) | Same as USB |
-| BLE — Meshtastic service | Meshtastic phone apps (toRadio/fromRadio/fromNum) |
-| BLE — Nordic UART Service | MeshCore app (one companion frame per write) or Reticulum/Sideband (KISS stream) |
+| File | Use it for | Address |
+|---|---|---|
+| `...-install.bin` | first install, or starting over | `0x0` |
+| `...-update.bin` | updating a board that already runs Igigi; keeps settings | `0x10000` |
 
-The device advertises as **Igigi** with both BLE services, so all three
-apps find it.
+### In the browser (Chrome or Edge on a computer)
+
+1. Plug the board in and open <https://espressif.github.io/esptool-js/>.
+2. Click **Connect** and pick the *USB JTAG/serial debug unit* port.
+3. Click **Erase Flash** and wait for it to finish.
+4. Set the flash address to `0x0`, choose the `install.bin` file, click **Program**.
+5. When it is done, press **RST** on the board.
+
+### On the command line
+
+```bash
+pip install --upgrade esptool
+esptool --chip esp32s3 --port PORT erase-flash
+esptool --chip esp32s3 --port PORT write-flash 0x0 igigi-vX.Y.Z-heltec-v4-install.bin
+```
+
+Then press **RST**. `PORT` is `/dev/ttyACM0` on Linux, `/dev/cu.usbmodem...` on macOS, or
+`COM3` or similar on Windows (see Device Manager). These are esptool 5 commands;
+version 4 is called `esptool.py` and spells them `erase_flash` and `write_flash`.
+
+**Board not found, or it will not connect?** Hold **PRG**, tap **RST**, release
+**PRG**, and try again. That starts the board's built-in loader.
+
+To check a download, compare it with `SHA256SUMS.txt` from the same release.
+
+## First start
+
+The name and a short animation play, then the Home page appears after about 8 seconds.
+A new board starts in Meshtastic mode with the US region.
+
+- **Meshtastic:** set the region in the app under *LoRa*. Supported: US, EU_868, JP,
+  ANZ, KR, TW, RU, IN, NZ_865, TH, UA_868, MY_919, SG_923, PH_868, PH_915, KZ_863,
+  NP_865, BR_902. 433 MHz regions are not possible on this hardware.
+- **MeshCore:** starts on 910.525 MHz, SF7, 62.5 kHz. Set the radio preset your local
+  network uses in the app.
+- **Reticulum:** the app sets the radio. Every node must use the same frequency,
+  bandwidth, spreading factor and coding rate.
+
+The amplifier can put out about 28 dBm (0.6 W). You are responsible for
+staying within your country's frequency, power and duty-cycle rules.
+
+## Connect an app
+
+| Network | Bluetooth name | USB |
+|---|---|---|
+| Meshtastic | `Igigi XXXX` | yes |
+| MeshCore | `Igigi XXXX` | yes |
+| Reticulum | `RNode XXXX` (pairing needed) | yes |
+
+`XXXX` is the end of the board's node ID, so two boards are easy to tell apart.
+
+**Meshtastic and MeshCore:** search for the board in the app and connect. The board
+switches network when the app starts talking to it. If your phone still shows an older
+name, forget the device in its Bluetooth settings and search again.
 
 | | Meshtastic | MeshCore | Reticulum |
 |---|---|---|---|
-| Radio | 906.875 MHz, LongFast (SF11/250 kHz), sync 0x2B | set by the app; default 910.525 MHz SF7/62.5 kHz, sync 0x12 | set by the host (RNode interface config) |
-| Identity | node number from the device key; owner name set in the app | its own Ed25519 identity, contacts, channels | none (the host owns identities) |
-| Saved across reboot | mode, owner name | mode, name, radio settings, contacts, channels | mode |
-| Repeats others' packets | yes (managed flooding, `AT+REPEATER=0` to stop) | only if "client repeat" is enabled in the app | never |
+| Default radio | 906.875 MHz, LongFast (SF11/250 kHz) | 910.525 MHz, SF7/62.5 kHz | set by the app |
+| Identity | node number and keys on the board, name set in the app | its own identity, contacts and channels | held by the app |
+| Repeats others' packets | yes (`AT+REPEATER=0` stops it) | only with "client repeat" on in the app | never |
 
-### On-device screen and button
-
-The OLED shows which mesh is active and how an app is attached. The **PRG**
-button drives it:
-
-- **Short press** — next page: Home, Radio, Mesh, Last message, System.
-- **Long press** — mode menu (Meshtastic / MeshCore / Reticulum / Send advert /
-  Pair Bluetooth).
-  Short press moves, long press selects. This switches mesh without any app.
-- Incoming messages pop up for a few seconds. The screen sleeps after 5 minutes;
-  any press wakes it.
-
-### Reticulum apps (Columba, MeshChatX, Sideband, `rnsd`)
+### Reticulum (Columba, MeshChatX, Sideband, `rnsd`)
 
 In Reticulum mode Igigi presents itself as a **Heltec LoRa32 V4 RNode,
 firmware 1.86**: `rnodeconf --info` identifies it, and the host gets the same
@@ -72,37 +118,109 @@ channel statistics, airtime limits, CSMA and battery reports a real RNode sends.
   3. In the app choose the paired device (RNS config: `port = ble://RNode XXXX`).
 - `AT+BT` shows the Bluetooth name and paired count, `AT+BTPAIR` shows a PIN,
   `AT+BTUNPAIR` forgets all paired devices. `rnodeconf -p` also starts pairing.
-- In the other two modes the board advertises as `Igigi`, as before, on a
+- In the other two modes the board advertises as `Igigi XXXX` on a
   different Bluetooth address — so a phone keeps the two apart.
 
 A host can store radio settings on the board (`rnodeconf --tnc ...`); they are
 restored at boot. Igigi's identity and firmware cannot be rewritten by
-RNode tools: `rnodeconf --autoinstall`/`--update` must not be used (see below),
+RNode tools: `rnodeconf --autoinstall`/`--update` must not be used (see [Updating](#updating)),
 and the "device signature unverified" notice is expected for any RNode not
 signed by its vendor.
 
-### What has been verified
+## Screen and button
 
-Checked on a real Heltec V4 with each project's own client software over USB
-(`tools/apptest.sh`): the Meshtastic CLI, the MeshCore Python library, and a
-real Reticulum instance each connect, configure and transmit, back to back with
-no reset. MeshCore packets produced by Igigi are also decoded and
-signature-checked by an independent MeshCore decoder. Meshtastic and Reticulum
-were earlier proven over the air against stock firmware (see STATUS.md).
+- **Short press PRG:** next page (Home, Radio, Mesh, Last message, System).
+- **Hold PRG** (about a second): menu with Meshtastic, MeshCore, Reticulum, Send advert,
+  Pair Bluetooth, Power off and Back. Short press moves down, hold selects.
+- New messages pop up for a few seconds. The screen sleeps after 5 minutes; any
+  press wakes it.
 
-All three have also been proven over the air against stock firmware on a
-second V4: Meshtastic 2.7.26, MeshCore companion 1.19.0 and RNode 1.86.
+### Power and battery
 
-Not yet checked: anything over **Bluetooth** since v1.3.0 — including the new Reticulum pairing
-(the dev machine has no Bluetooth adapter). See STATUS.md.
+- **Off:** menu → *Power off*. **On:** press **RST**.
+- The percentage is at the top right of every page. A bolt means a computer is connected
+  by USB; a plain charger is not detected. `PWR` means no battery was found.
+- The percentage is estimated from voltage and reads high while charging.
+- The LED blinks briefly for each packet, and every 30 seconds when the battery is
+  nearly empty. Otherwise it stays dark.
 
-### Do not use the apps' firmware updaters
+## Updating
 
-Igigi is its own firmware that speaks these protocols; it is not a build of
-Meshtastic, MeshCore or RNode. If an app offers to "update firmware", decline —
-that would replace Igigi with the stock firmware. Update by flashing a new
-Igigi build. `tools/upstream_check.py` reports when one of the three
-projects has released something newer than Igigi was last checked against.
+Download the `update.bin` file from the new release and write it to `0x10000`,
+**without erasing**. Name, identity, contacts, channels and pairings stay.
+
+```bash
+esptool --chip esp32s3 --port PORT write-flash 0x10000 igigi-vX.Y.Z-heltec-v4-update.bin
+```
+
+In the browser flasher: address `0x10000`, choose the file, **Program**, and skip *Erase
+Flash*. Then press **RST**. Writing `install.bin` instead gives the board a new identity and
+default settings.
+
+**Do not use the firmware updaters in the Meshtastic, MeshCore or RNode tools.** Igigi is its
+own firmware that speaks those protocols, and they would replace it. When one of
+those projects changes something that matters, it arrives in a new Igigi release.
+
+**Going back to stock firmware:** flash it with that project's own flasher and choose
+a full erase.
+
+## Troubleshooting
+
+| Problem | Try |
+|---|---|
+| Computer does not see the board | Another cable (many only charge); hold PRG, tap RST, release PRG |
+| Blank screen after flashing | Press RST. If still blank, erase and install again |
+| Blank screen in use | It sleeps after 5 minutes: press PRG. If it was powered off: press RST |
+| App cannot find it over Bluetooth | Close other apps that may hold the connection; look for the name in the table above; forget the old entry on the phone |
+| Reticulum app does not list it | Choose *Pair Bluetooth* in the menu and pair first |
+| No other nodes | Same region and preset as your neighbours? Is the right network on screen? |
+| Reticulum error count climbs | Settings differ from the other nodes, or there is interference |
+| Linux: port busy or odd behaviour | ModemManager is probing it, see below |
+
+**Linux:** ModemManager can mistake the board for a modem. Tell it to leave Espressif devices alone:
+
+```bash
+echo 'ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ENV{ID_MM_DEVICE_IGNORE}="1"' \
+  | sudo tee /etc/udev/rules.d/99-espressif-ignore-mm.rules
+sudo udevadm control --reload-rules
+```
+
+If you get "permission denied" on the port, add yourself to the `dialout` group and log in again.
+
+When reporting a problem, include the output of `ATI`, `AT+STATUS` and `AT+MODE`, what
+you did, and the app and its version.
+
+## AT console
+
+Type these in a serial terminal over USB, over the header UART (GPIO43/44, 115200 baud)
+or over Bluetooth UART. `AT+HELP` lists them all. After using an app, pause a second first.
+
+| Command | |
+|---|---|
+| `ATI` | firmware version |
+| `AT+STATUS` | radio, battery, packet and error counts |
+| `AT+MODE`, `AT+MODE=1`/`2`/`3` | show, or select Meshtastic / MeshCore / Reticulum |
+| `AT+MT`, `AT+MCINFO`, `AT+RN` | details for each network |
+| `AT+NODES` | Meshtastic node list |
+| `AT+BT`, `AT+BTPAIR`, `AT+BTUNPAIR` | Bluetooth state, show a PIN, forget paired devices |
+| `AT+REPEATER=0`/`1` | Meshtastic rebroadcasting off / on |
+| `AT+POWEROFF` | switch off |
+
+## What is tested, and what is not
+
+Tested on real V4.2 boards:
+
+- The Meshtastic CLI, the MeshCore Python library and Reticulum each connect,
+  configure and transmit over USB, one after another without a reset.
+- Over the air against stock Meshtastic 2.7.26, MeshCore companion 1.19.0 and RNode 1.86.
+- Encrypted Meshtastic direct messages between two Igigi boards.
+- Pairing and connecting Columba over Bluetooth (with v1.5.1).
+
+Not tested yet: battery life, range, long-term stability, the phone apps with this
+version, a V4.3 board on the air, and regions other than the US.
+
+Not included: WiFi, MQTT, GPS, updates over the air, and running two networks at once.
+This is young software; do not rely on it for emergencies.
 
 ## Hardware (Heltec WiFi LoRa 32 V4)
 
@@ -111,60 +229,37 @@ projects has released something newer than Igigi was last checked against.
 - OLED: SDA 17, SCL 18, RST 21, powered by Vext (GPIO36, active low)
 - LED GPIO35, battery ADC GPIO1 behind ADC_CTRL GPIO37 (active high), 2.5 dB attenuation
 
-## Flash (prebuilt)
-
-Put the board in download mode if needed (hold PRG/BOOT while pressing RST), then:
-
-```bash
-pip install esptool
-esptool.py --chip esp32s3 -p /dev/ttyACM0 write_flash 0x0 igigi-esp32s3.bin
-```
-
 ## Build from source
 
+On Linux with [Rust](https://rustup.rs), plus the
+[ESP-IDF prerequisites](https://docs.espressif.com/projects/esp-idf/en/v5.2.1/esp32s3/get-started/linux-macos-setup.html):
+
 ```bash
-espup install
+git clone https://github.com/AlienMajik/Igigi.git && cd Igigi
+tools/release_build.sh setup    # pinned toolchain, x86_64 Linux
+tools/release_build.sh build    # writes dist/
+```
+
+The first build downloads ESP-IDF and takes a while. The script puts your checkout's path
+into `sdkconfig.defaults`; leave that change out of commits. After that, for development:
+
+```bash
 . ~/export-esp.sh
-# ESP-IDF wants an absolute path to the partition table; set it once per checkout
-sed -i "s|FILENAME=.*|FILENAME=\"$PWD/partitions.csv\"|" sdkconfig.defaults
 cargo build --release
-espflash flash --partition-table partitions.csv --after watchdog-reset target/xtensa-esp32s3-espidf/release/igigi
+espflash flash --partition-table partitions.csv --after watchdog-reset \
+  target/xtensa-esp32s3-espidf/release/igigi
 ```
 
-Use `--after watchdog-reset`: on native-USB (USB-Serial-JTAG) boards a plain RTS
-reset tends to land back in download mode.
+Use `--after watchdog-reset`: a plain reset over native USB tends to land back in the loader.
 
-Logs appear on both the header UART (GPIO43/44) and the USB-C port. As soon as an
-app sends protocol data over USB, logging is muted so log text can never corrupt
-protocol frames; it stays muted for as long as the app session lasts.
+- Tests that need no board: `cd crypto-kat && cargo test`
+- App test on a connected board: `tools/apptest.sh PORT` (it transmits)
+- `tools/upstream_check.py` reports new Meshtastic, MeshCore and RNode releases
+- `STATUS.md` holds the engineering notes; `tools/README.md` describes the scripts
 
-### Linux host note (important)
-
-ModemManager probes new serial devices with AT commands — which Igigi answers,
-so ModemManager may claim the board as a modem and interfere. Tell it to ignore
-Espressif devices:
-
-```bash
-echo 'ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="303a", ENV{ID_MM_DEVICE_IGNORE}="1"' \
-  | sudo tee /etc/udev/rules.d/99-espressif-ignore-mm.rules
-sudo udevadm control --reload-rules
-```
-
-### Known quirks
-
-- Boot takes ~8 s (USB enumeration delay plus the boot animation).
-- Battery percentage is only meaningful with a battery attached to the JST connector.
-
-## Repeater
-
-In Meshtastic mode the board rebroadcasts other nodes' packets like any Meshtastic client
-(hop limit decremented, duplicates suppressed). Disable with `AT+REPEATER=0`.
-
-## AT console
-
-Type `AT` commands over USB, UART or BLE NUS (`AT+HELP` lists them). `AT+MODE` shows the
-active mesh, `AT+MODE=1|2|3` selects Meshtastic / MeshCore / Reticulum, `AT+MCINFO` shows the
-MeshCore identity, `AT+RN` the Reticulum radio, `AT+BT` the Bluetooth state. The console also works between app sessions: pause a second, then type.
+**Releasing:** set the version in `Cargo.toml` and `FIRMWARE_VERSION` in `src/main.rs`, rewrite
+`docs/release-notes.md`, commit, then push a matching tag such as `v1.6.1`. GitHub tests,
+builds and publishes it.
 
 ## Credits and license
 
