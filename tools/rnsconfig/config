@@ -7,7 +7,7 @@
   loglevel = 6
 
 [interfaces]
-  [[LunarCore RNode]]
+  [[Igigi RNode]]
     type = RNodeInterface
     interface_enabled = True
     port = /dev/ttyACM0

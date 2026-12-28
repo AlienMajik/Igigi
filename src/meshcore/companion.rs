@@ -116,7 +116,7 @@ const REPEAT_FREQ_RANGES: [(u32, u32); 3] =
     [(433_000, 433_000), (869_495, 869_495), (918_000, 918_000)];
 
 pub const BUILD_DATE: &str = "24 Dec 2026";
-pub const MANUFACTURER: &str = "Heltec V4 (LunarCore)";
+pub const MANUFACTURER: &str = "Heltec V4 (Igigi)";
 
 fn put_str(f: &mut Vec<u8>, s: &str, width: usize) {
     let b = s.as_bytes();

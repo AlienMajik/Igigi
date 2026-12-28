@@ -126,6 +126,33 @@ pub enum Link {
     Ble,
 }
 
+/// Rows of signal history on the Reticulum screen (two samples a second).
+pub const WF_ROWS: usize = 40;
+/// Longest history bar, in pixels.
+const WF_WIDTH: u8 = 12;
+/// History entry for one of our own transmissions.
+pub const WF_TX: u8 = 0xFF;
+
+/// Bar length for a channel level: -135 dBm is empty, -60 dBm full.
+pub fn wf_bar(dbm: i16) -> u8 {
+    let v = (dbm.clamp(-135, -60) + 135) as u32;
+    (v * WF_WIDTH as u32 / 75) as u8
+}
+
+/// The RNode-style figures on the Reticulum Home page.
+pub struct RnView<'a> {
+    pub online: bool,
+    /// Bits per second.
+    pub bitrate: u32,
+    /// Our transmit time, (last 15 s, last hour), as fractions.
+    pub airtime: (f32, f32),
+    /// Everyone's use of the channel, same form.
+    pub load: (f32, f32),
+    /// Ring of bar lengths, oldest at `waterfall_at`.
+    pub waterfall: &'a [u8; WF_ROWS],
+    pub waterfall_at: usize,
+}
+
 /// Everything the screens show, gathered by the main loop.
 pub struct UiData<'a> {
     pub mode: Mode,
@@ -134,9 +161,14 @@ pub struct UiData<'a> {
     pub node_id: u32,
     /// 64x64 picture a Reticulum host drew (8 bytes per row, MSB first).
     pub ext_fb: Option<&'a [u8; 512]>,
+    /// Set in Reticulum mode.
+    pub rn: Option<RnView<'a>>,
     pub battery_pct: u8,
     pub battery_mv: u32,
-    pub usb_power: bool,
+    /// No cell on the battery connector.
+    pub no_battery: bool,
+    /// A computer is on the USB port, so the cell is charging.
+    pub plugged: bool,
     pub freq_khz: u32,
     pub sf: u8,
     pub bw_hz: u32,
@@ -169,6 +201,7 @@ pub enum UiAction {
     Announce,
     /// Show a Bluetooth pairing PIN (Reticulum mode).
     PairBluetooth,
+    PowerOff,
 }
 
 const MENU_TIMEOUT_MS: u32 = 8_000;
@@ -188,7 +221,11 @@ pub struct Ui {
     pub dirty: bool,
 }
 
-const MENU_ITEMS: usize = 6;
+const MENU_LABELS: [&str; 7] =
+    ["Meshtastic", "MeshCore", "Reticulum", "Send advert", "Pair Bluetooth", "Power off", "Back"];
+const MENU_ITEMS: usize = MENU_LABELS.len();
+/// Menu rows that fit on the screen.
+const MENU_ROWS: usize = 6;
 
 impl Ui {
     pub fn new() -> Self {
@@ -287,6 +324,7 @@ impl Ui {
                     }
                     3 => UiAction::Announce,
                     4 => UiAction::PairBluetooth,
+                    5 => UiAction::PowerOff,
                     _ => UiAction::None,
                 }
             }
@@ -326,15 +364,8 @@ impl Ui {
         d.clear();
         if let Some(sel) = self.menu {
             self.draw_menu(d, data, sel);
-        } else if let (Some(fb), Page::Home) = (data.ext_fb, self.page()) {
-            // The host owns the first page while its picture is switched on.
-            for y in 0..64usize {
-                for x in 0..64usize {
-                    if fb[y * 8 + x / 8] & (0x80 >> (x % 8)) != 0 {
-                        d.set_pixel(32 + x, y, true);
-                    }
-                }
-            }
+        } else if let (Some(rn), Page::Home) = (&data.rn, self.page()) {
+            self.draw_rnode(d, data, rn);
         } else {
             self.draw_banner(d, data);
             match self.page() {
@@ -359,39 +390,30 @@ impl Ui {
         d.fill_rect(0, 0, DISPLAY_WIDTH, 9, true);
         d.draw_text_inverted(2, 1, data.mode.title());
 
-        // Right side: link tag + battery glyph.
+        // Right to left: battery, link tag, envelope for waiting messages.
+        let mut x = DISPLAY_WIDTH - 1;
+        let batt = battery_text(data);
+        x -= batt.len() * 6;
+        d.draw_text_inverted(x, 1, &batt);
+        if data.plugged && !data.no_battery {
+            x -= 6;
+            draw_bolt(d, x, 1, false);
+        }
         let tag = match data.link {
             Link::Usb => "USB",
             Link::Ble => "BLE",
             Link::None => "",
         };
-        let batt_x = DISPLAY_WIDTH - 16;
         if !tag.is_empty() {
-            d.draw_text_inverted(batt_x - 4 - tag.len() * 6, 1, tag);
+            x -= 4 + tag.len() * 6;
+            d.draw_text_inverted(x, 1, tag);
         }
         if data.unread > 0 {
-            // Envelope marker for waiting messages.
-            let x = batt_x - 4 - tag.len() * 6 - 10;
+            x -= 10;
             d.fill_rect(x, 2, 7, 5, false);
-            d.set_pixel(x + 1, 3, true);
-            d.set_pixel(x + 2, 4, true);
-            d.set_pixel(x + 3, 5, true);
-            d.set_pixel(x + 4, 4, true);
-            d.set_pixel(x + 5, 3, true);
-        }
-        // Battery outline (dark on the lit banner) with a fill level.
-        d.fill_rect(batt_x, 2, 12, 5, false);
-        d.fill_rect(batt_x + 12, 3, 1, 3, false);
-        d.fill_rect(batt_x + 1, 3, 10, 3, true);
-        if data.usb_power {
-            // On external power: lightning tick instead of a level.
-            d.set_pixel(batt_x + 6, 3, false);
-            d.set_pixel(batt_x + 5, 4, false);
-            d.set_pixel(batt_x + 6, 4, false);
-            d.set_pixel(batt_x + 5, 5, false);
-        } else {
-            let fill = (data.battery_pct.min(100) as usize * 10 + 50) / 100;
-            d.fill_rect(batt_x + 1, 3, fill, 3, false);
+            for (dx, dy) in [(1, 3), (2, 4), (3, 5), (4, 4), (5, 3)] {
+                d.set_pixel(x + dx, dy, true);
+            }
         }
     }
 
@@ -488,6 +510,90 @@ impl Ui {
         d.draw_text(0, 56, &line);
     }
 
+    /// Reticulum Home, laid out like an RNode: the left half is the host's
+    /// picture (Columba and others draw their logo) or, without one, the
+    /// airtime figures; the right half is always the radio's own status.
+    fn draw_rnode<I2C, E>(&self, d: &mut Display<I2C>, data: &UiData, rn: &RnView)
+    where
+        I2C: embedded_hal::i2c::I2c<Error = E>,
+    {
+        let mut line: String<21> = String::new();
+        if let Some(fb) = data.ext_fb {
+            for y in 0..64usize {
+                for x in 0..64usize {
+                    if fb[y * 8 + x / 8] & (0x80 >> (x % 8)) != 0 {
+                        d.set_pixel(x, y, true);
+                    }
+                }
+            }
+        } else {
+            if rn.online {
+                if rn.bitrate < 1000 {
+                    let _ = write!(line, "{} bps", rn.bitrate);
+                } else {
+                    let _ = write!(line, "{}.{} kbps", rn.bitrate / 1000, rn.bitrate % 1000 / 100);
+                }
+            } else {
+                let _ = line.push_str("Radio off");
+            }
+            d.draw_text(0, 1, &line);
+            d.draw_text(0, 12, "Airtime");
+            percent_pair(&mut line, rn.airtime);
+            d.draw_text(0, 22, &line);
+            d.fill_rect(0, 33, 62, 31, true);
+            d.draw_text_inverted(2, 35, "Channel");
+            d.draw_text_inverted(2, 44, "load");
+            percent_pair(&mut line, rn.load);
+            d.draw_text_inverted(2, 54, &line);
+            d.draw_vline(64, 0, 64, true);
+        }
+
+        const X: usize = 67;
+        d.draw_text(X, 1, match data.link {
+            Link::Ble => "BLE",
+            Link::Usb => "USB",
+            Link::None => "Idle",
+        });
+        let batt = battery_text(data);
+        let bx = DISPLAY_WIDTH - batt.len() * 6;
+        d.draw_text(bx, 1, &batt);
+        if data.plugged && !data.no_battery {
+            draw_bolt(d, bx - 7, 1, true);
+        }
+        d.draw_hline(X, 10, DISPLAY_WIDTH - X, true);
+
+        line.clear();
+        let _ = write!(line, "{}.{:03}", data.freq_khz / 1000, data.freq_khz % 1000);
+        d.draw_text(X, 13, &line);
+        line.clear();
+        if !data.radio_ok {
+            let _ = line.push_str("FAULT");
+        } else if rn.online {
+            let _ = write!(line, "SF{}/{}", data.sf, data.bw_hz / 1000);
+        } else {
+            let _ = line.push_str("Off");
+        }
+        d.draw_text(X, 23, &line);
+        for (y, tag, n) in [(34, "Rx", data.rx_count), (44, "Tx", data.tx_count), (54, "Er", data.rx_errors)] {
+            line.clear();
+            let _ = if n < 10_000 { write!(line, "{} {}", tag, n) } else { write!(line, "{} {}k", tag, n / 1000) };
+            d.draw_text(X, y, &line);
+        }
+
+        // Signal history, newest at the bottom; our own sends are checkered.
+        for row in 0..WF_ROWS {
+            let v = rn.waterfall[(rn.waterfall_at + row) % WF_ROWS];
+            let y = 23 + row;
+            if v == WF_TX {
+                for i in 0..WF_WIDTH as usize / 2 {
+                    d.set_pixel(115 + i * 2 + row % 2, y, true);
+                }
+            } else {
+                d.draw_hline(115, y, v.min(WF_WIDTH) as usize, true);
+            }
+        }
+    }
+
     fn draw_radio<I2C, E>(&self, d: &mut Display<I2C>, data: &UiData)
     where
         I2C: embedded_hal::i2c::I2c<Error = E>,
@@ -581,8 +687,8 @@ impl Ui {
         d.draw_text(0, 32, &line);
 
         line.clear();
-        if data.usb_power {
-            let _ = write!(line, "Power USB");
+        if data.no_battery {
+            let _ = write!(line, "No battery (USB)");
         } else {
             let _ = write!(line, "Batt {}% {}.{:02}V", data.battery_pct, data.battery_mv / 1000, (data.battery_mv % 1000) / 10);
         }
@@ -599,9 +705,9 @@ impl Ui {
     {
         d.fill_rect(0, 0, DISPLAY_WIDTH, 9, true);
         d.draw_text_inverted(2, 1, "SELECT MODE");
-        let labels = ["Meshtastic", "MeshCore", "Reticulum", "Send advert", "Pair Bluetooth", "Back"];
-        for (i, label) in labels.iter().enumerate() {
-            let y = 10 + i * 9;
+        let top = (sel + 1).saturating_sub(MENU_ROWS);
+        for (i, label) in MENU_LABELS.iter().enumerate().skip(top).take(MENU_ROWS) {
+            let y = 10 + (i - top) * 9;
             let current = i < 3 && Mode::ALL[i] == data.mode;
             if i == sel {
                 d.fill_rect(0, y - 1, DISPLAY_WIDTH, 9, true);
@@ -630,6 +736,43 @@ impl Ui {
         d.fill_rect(2, 13, DISPLAY_WIDTH - 4, 11, true);
         d.draw_text_inverted(6, 15, &self.toast_title);
         draw_wrapped_width(d, 6, 27, 3, 19, &self.toast_text);
+    }
+}
+
+/// Charge for the header: "84%", or "PWR" when running without a cell.
+fn battery_text(data: &UiData) -> String<4> {
+    let mut s: String<4> = String::new();
+    if data.no_battery {
+        let _ = s.push_str("PWR");
+    } else {
+        let _ = write!(s, "{}%", data.battery_pct.min(100));
+    }
+    s
+}
+
+/// 5x7 lightning bolt: charging.
+fn draw_bolt<I2C, E>(d: &mut Display<I2C>, x: usize, y: usize, on: bool)
+where
+    I2C: embedded_hal::i2c::I2c<Error = E>,
+{
+    for (row, bits) in [0b00010u8, 0b00100, 0b01100, 0b11111, 0b00110, 0b00100, 0b01000].iter().enumerate() {
+        for col in 0..5 {
+            if bits & (0b10000 >> col) != 0 {
+                d.set_pixel(x + col, y + row, on);
+            }
+        }
+    }
+}
+
+/// "0.4% 12%": tenths below ten percent, whole numbers above.
+fn percent_pair(line: &mut String<21>, (a, b): (f32, f32)) {
+    line.clear();
+    for (i, f) in [a, b].into_iter().enumerate() {
+        if i > 0 {
+            let _ = line.push(' ');
+        }
+        let t = (f * 1000.0) as u32;
+        let _ = if t < 100 { write!(line, "{}.{}%", t / 10, t % 10) } else { write!(line, "{}%", (t / 10).min(100)) };
     }
 }
 

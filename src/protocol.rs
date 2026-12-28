@@ -437,6 +437,6 @@ pub fn parse_config(data: &[u8]) -> Option<crate::sx1262::RadioConfig> {
         preamble_length,
         crc_enabled: flags & 0x01 != 0,
         implicit_header: flags & 0x02 != 0,
-        ldro: flags & 0x04 != 0,
+        ldro: if flags & 0x04 != 0 { Some(true) } else { None },
     })
 }

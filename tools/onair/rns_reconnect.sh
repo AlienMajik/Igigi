@@ -3,7 +3,7 @@
 # then a fresh Reticulum start: must come online first time, every round
 # ("ONLINE True after ~2.8 s", no "Could not detect device").
 #   tools/onair/rns_reconnect.sh <lunarcore-port> <second-rnode-port> [rounds]
-A=${1:?LunarCore port}; B=${2:?second RNode port}; N=${3:-4}
+A=${1:?Igigi port}; B=${2:?second RNode port}; N=${3:-4}
 HERE=$(cd "$(dirname "$0")" && pwd); PY=$HERE/../testenv/bin/python
 . "$HERE/rnscfg.sh"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT

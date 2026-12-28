@@ -1,9 +1,9 @@
 [package]
-name = "lunarcore"
-version = "1.5.1"
+name = "igigi"
+version = "1.6.0"
 edition = "2021"
 authors = ["Yours App Team"]
-description = "LunarCore - Unified mesh firmware supporting MeshCore, Meshtastic, and RNode/Reticulum protocols"
+description = "Igigi - Unified mesh firmware supporting MeshCore, Meshtastic, and RNode/Reticulum protocols"
 license = "MIT"
 repository = "https://github.com/anthropics/lunarcore"
 readme = "README.md"
@@ -42,5 +42,5 @@ debug = true
 opt-level = "z"
 
 [[bin]]
-name = "lunarcore"
+name = "igigi"
 path = "src/main.rs"

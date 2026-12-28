@@ -331,7 +331,7 @@ impl Prefs {
 
     pub fn name_str(&self) -> &str {
         let n = self.node_name.iter().position(|&b| b == 0).unwrap_or(self.node_name.len());
-        core::str::from_utf8(&self.node_name[..n]).unwrap_or("LunarCore")
+        core::str::from_utf8(&self.node_name[..n]).unwrap_or("Igigi")
     }
 
     pub fn set_name(&mut self, name: &[u8]) {
@@ -557,7 +557,7 @@ impl MeshCore {
         // Default node name: hex of the first four public-key bytes, like
         // upstream, prefixed so it is recognisable in a contact list.
         let mut name = heapless::String::<32>::new();
-        let _ = name.push_str("Lunar-");
+        let _ = name.push_str("Igigi-");
         for b in &ident.pub_key[..2] {
             let _ = name.push(b"0123456789ABCDEF"[(b >> 4) as usize] as char);
             let _ = name.push(b"0123456789ABCDEF"[(b & 15) as usize] as char);
@@ -674,6 +674,11 @@ impl MeshCore {
         match Prefs::from_blob(blob) {
             Some((p, rtc)) => {
                 self.prefs = p;
+                // Default name from before the firmware was renamed.
+                if let Some(id) = self.prefs.name_str().strip_prefix("Lunar-").filter(|r| r.len() == 4) {
+                    let name = [b"Igigi-", id.as_bytes()].concat();
+                    self.prefs.set_name(&name);
+                }
                 if rtc > self.rtc_now() {
                     self.rtc_set(rtc);
                 }

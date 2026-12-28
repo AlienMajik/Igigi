@@ -1,6 +1,64 @@
-# LunarCore — Working State & TODO
+# Igigi (formerly LunarCore) — Working State & TODO
 
-Snapshot: 2026-12-24. Firmware **v1.5.1**, hardware-verified on Heltec WiFi LoRa 32 **V4**.
+Snapshot: 2026-12-28. Firmware **v1.6.0**, runs on Heltec WiFi LoRa 32 **V4**.
+
+## v1.6.0 — Igigi: battery, power off, LED, boot animation (2026-12-28)
+
+- **Renamed to Igigi** wherever it is seen: screens, Bluetooth name, default
+  node names (saved default names are converted, chosen names kept), version
+  strings, binary (`igigi`). The NVS namespace and key-derivation labels still
+  say `lunarcore` on purpose: changing them would give every board a new
+  identity and lose its settings.
+- **Battery**: the ADC driver returns millivolts and they were scaled a second
+  time, so a 3.9 V cell read 1.1 V and counted as "no battery" everywhere,
+  including in the apps. Now calibrated, averaged over 16 samples, and shown as
+  a percentage on every page, with a bolt while a computer is on the USB port
+  (a plain charger cannot be detected).
+- **Power off** in the PRG menu, or `AT+POWEROFF`: saves pending data, switches
+  the display, amplifier and radio off and enters deep sleep. RST turns it on.
+  `AT+POWEROFF=n` wakes by itself after roughly n seconds (testing).
+- **LED** was toggling every 2 s when idle. Now dark, with a 20 ms blip per
+  packet and one every 30 s when the cell is under 3.2 V.
+- **Bluetooth name** carries the end of the node ID (`Igigi 5651`).
+- **Boot animation**: the name, then a maltipoo and a pyramid (`draw_boot_frame`).
+- **Channel-busy time**: a packet being received blocked transmission for only
+  120 symbols (2 s at SF11/125 kHz, where packets last up to 7 s), so replies
+  went out on top of it. Now until the packet ends. The transmit timeout
+  follows the packet length instead of a fixed 10 s, too short at SF12.
+
+Verified: host tests 161 + 7 + 5 + 10; `tools/apptest.sh` ALL PASS; full
+Reticulum session against RNode 1.86 at SF11/125 kHz 9 of 9; overlap test 3 of
+3; `AT+POWEROFF=n` sleeps and boots cleanly; two Igigi boards exchange
+encrypted Meshtastic DMs; both boards, each with a cell fitted, read 3.94 V
+(not compared with a meter). Not verified: the physical OLED, RST after power
+off, sleep current, the phone apps with the new Bluetooth name, and what is
+shown with no cell fitted.
+
+## v1.5.2 — Reticulum at SF11/125 kHz, RNode screen (2026-12-28)
+
+From the first hands-on test with Columba over Bluetooth (pairing works):
+about 52 receive errors, other nodes unreachable, screen stuck on Columba's
+logo. The radio was at 908.3125 MHz SF11/125 kHz CR 4/8.
+
+- **Low data rate optimisation did not match RNode.** RNode decides with
+  whole-number division, `(1<<sf)/(bw/1000) > 16`, so a 16.384 ms symbol
+  (SF11/125, SF12/250, SF10/62.5) leaves it off. LunarCore turned it on, as
+  RadioLib does, and packets failed their CRC in both directions. v1.5.1 was
+  only tested at SF8, where both rules agree. `RadioConfig::ldro` is now
+  `None` (RadioLib rule: Meshtastic, MeshCore) or `Some` (exactly as given:
+  RNode).
+- **Reticulum Home page laid out like an RNode.** The host's picture takes the
+  left half only; link, frequency, SF/BW, RX/TX/errors and signal history stay
+  on the right. Without a picture the left half shows bit rate, airtime and
+  channel load. The picture is dropped when the host's session ends.
+- Signal levels reported to Reticulum hosts have the front-end gain taken off
+  (17 dB on V4.2, 21 dB on V4.3), as RNode does.
+- `AT+STATUS` shows the error count, `AT+RN` the low-data-rate setting.
+
+Verified against a real RNode 1.86 at SF11/125 kHz CR 4/8: 6 of 6 raw packets
+each way; with the old setting forced (`LDRO=1 rnode_rawpair.py`) 0 of 3 each
+way and one error counted per packet. Not verified: Columba with this version,
+and the new screen on the physical OLED (host renders only).
 
 ## v1.5.1 — on-air proof against stock MeshCore and a real RNode (2026-12-24)
 

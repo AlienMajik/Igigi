@@ -1,4 +1,4 @@
-"""On-air MeshCore interop: A = LunarCore, B = stock. Zero-hop adverts and a private channel keep it local."""
+"""On-air MeshCore interop: A = Igigi, B = stock. Zero-hop adverts and a private channel keep it local."""
 import asyncio, sys, time, hashlib
 from meshcore import MeshCore, EventType
 async def connect(port):
@@ -27,8 +27,8 @@ async def main():
         await B.commands.send_advert(flood=False); await asyncio.sleep(4)
         ca, cb = await has_contact(A, kb), await has_contact(B, ka)
         if ca and cb: break
-    res["A (LunarCore) learned stock from its advert"] = bool(ca)
-    res["B (stock) learned LunarCore from its advert"] = bool(cb)
+    res["A (Igigi) learned stock from its advert"] = bool(ca)
+    res["B (stock) learned Igigi from its advert"] = bool(cb)
     if ca: print("A sees:", ca.get("adv_name"), "type", ca.get("type"), "path_len", ca.get("out_path_len"))
     if cb: print("B sees:", cb.get("adv_name"), "type", cb.get("type"), "path_len", cb.get("out_path_len"))
     async def dm(src, dst_contact, text, tag_dst):
@@ -43,9 +43,9 @@ async def main():
     if ca and cb:
         for i in (1, 2):
             a, g = await dm(A, ca, "lunar->stock %d" % i, "B")
-            res["DM %d LunarCore->stock delivered" % i] = g; res["DM %d LunarCore->stock acked" % i] = a
+            res["DM %d Igigi->stock delivered" % i] = g; res["DM %d Igigi->stock acked" % i] = a
             a, g = await dm(B, cb, "stock->lunar %d" % i, "A")
-            res["DM %d stock->LunarCore delivered" % i] = g; res["DM %d stock->LunarCore acked" % i] = a
+            res["DM %d stock->Igigi delivered" % i] = g; res["DM %d stock->Igigi acked" % i] = a
         ca2, cb2 = await has_contact(A, kb), await has_contact(B, ka)
         print("paths after DMs: A->B", ca2.get("out_path_len"), " B->A", cb2.get("out_path_len"))
     # 2. private channel

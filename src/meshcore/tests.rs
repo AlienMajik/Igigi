@@ -554,7 +554,7 @@ fn dump_vectors() {
     grab(&mut s, "advertB");
     let mut cmd = vec![CMD_SEND_CHANNEL_TXT_MSG, TXT_TYPE_PLAIN, 0];
     cmd.extend_from_slice(&1_800_000_200u32.to_le_bytes());
-    cmd.extend_from_slice(b"hello from LunarCore");
+    cmd.extend_from_slice(b"hello from Igigi");
     s.a.handle_cmd(&cmd, s.now);
     grab(&mut s, "group");
     send_dm(&mut s, b"direct hello");

@@ -1,5 +1,8 @@
 import serial, sys, time, os
 FEND, FESC = 0xC0, 0xDB
+# Radio settings, overridable: FREQ BW SF CR, WAIT (seconds per packet),
+# N (packets per size), LDRO=0/1 (forces it on Igigi only, as a control).
+E = lambda k, v: int(os.environ.get(k, v))
 def enc(cmd, data):
     out = bytearray([FEND, cmd])
     for b in data:
@@ -27,17 +30,17 @@ class R:
             s.frames.append((raw[0], bytes(d)))
     def cfg(s, txp):
         time.sleep(3); s.s.write(enc(0x08, [0x73])); time.sleep(0.5)
-        for c, d in ((0x01, (914875000).to_bytes(4, 'big')), (0x02, (125000).to_bytes(4, 'big')), (0x03, [txp]), (0x04, [8]), (0x05, [5]), (0x06, [1])):
+        for c, d in ((0x01, E('FREQ', 914875000).to_bytes(4, 'big')), (0x02, E('BW', 125000).to_bytes(4, 'big')), (0x03, [txp]), (0x04, [E('SF', 8)]), (0x05, [E('CR', 5)]), (0x06, [1])):
             s.s.write(enc(c, d)); time.sleep(0.25)
         time.sleep(1); s.pump()
         errs = [f for f in s.frames if f[0] == 0x90]; st = [f for f in s.frames if f[0] == 0x06]
         print(s.name, "radio state", st[-1][1].hex() if st else None, "errors", errs); s.frames.clear()
-def trial(src, dst, size, n=3):
+def trial(src, dst, size, n=E('N', 3)):
     ok = 0; info = ""
     for i in range(n):
         p = os.urandom(size); dst.pump(); dst.frames.clear(); src.pump(); src.frames.clear()
         src.s.write(enc(0x00, p)); t = time.time(); got = False
-        while time.time() - t < 4:
+        while time.time() - t < E('WAIT', 4):
             dst.pump(); src.pump()
             for c, d in dst.frames:
                 if c == 0x00:
@@ -49,8 +52,9 @@ def trial(src, dst, size, n=3):
         time.sleep(0.4)
     rs = [d[0] - 157 for c, d in dst.frames if c == 0x23]
     return ok, n, info, rs[-1] if rs else None
-A = R(sys.argv[1], "LunarCore"); B = R(sys.argv[2], "stock"); txp = int(sys.argv[3])
+A = R(sys.argv[1], "Igigi"); B = R(sys.argv[2], "stock"); txp = int(sys.argv[3])
 A.cfg(txp); B.cfg(txp)
+if "LDRO" in os.environ: A.s.write(enc(0x15, [E("LDRO", 0)])); time.sleep(1)
 for size in [int(x) for x in sys.argv[4].split(",")]:
-    print("%4d bytes  LunarCore->stock %s   stock->LunarCore %s" % (size, trial(A, B, size), trial(B, A, size)), flush=True)
+    print("%4d bytes  Igigi->stock %s   stock->Igigi %s" % (size, trial(A, B, size), trial(B, A, size)), flush=True)
 for r in (A, B): r.s.write(enc(0x06, [0])); r.s.write(enc(0x0A, [0xFF]))

@@ -1,4 +1,4 @@
-//! Unified byte-stream I/O for LunarCore.
+//! Unified byte-stream I/O for Igigi.
 //!
 //! The Heltec V4 exposes its USB-C port through the ESP32-S3's native
 //! USB-Serial-JTAG peripheral (there is no CP2102 bridge like the V3), so app

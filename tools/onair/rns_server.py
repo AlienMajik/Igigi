@@ -23,6 +23,6 @@ def on_link(link):
 dest.set_link_established_callback(on_link)
 t0 = time.time()
 while time.time() - t0 < float(sys.argv[2]):
-    dest.announce(); time.sleep(12)
+    dest.announce(); time.sleep(float(os.environ.get('ANN', 12)))
 i = RNS.Transport.interfaces[0]
 print("SERVER iface online %s txb %d rxb %d" % (i.online, i.txb, i.rxb), flush=True)

@@ -507,16 +507,13 @@ impl RNodeConfig {
     }
 
 
+    /// RNode firmware's `handleLowDataRate()`, whole-number division
+    /// included: a 16.384 ms symbol (SF11/125 kHz, SF12/250 kHz, SF10/62.5
+    /// kHz) counts as 16 and leaves the optimisation OFF, where RadioLib
+    /// turns it on. Both ends must agree or every packet fails its CRC.
     pub fn should_enable_ldro(&self) -> bool {
-
-
-        if self.bandwidth <= 125_000 {
-            self.spreading_factor >= 11
-        } else if self.bandwidth <= 250_000 {
-            self.spreading_factor >= 12
-        } else {
-            false
-        }
+        let khz = (self.bandwidth / 1000).max(1);
+        (1u32 << self.spreading_factor) / khz > 16
     }
 
 
@@ -577,7 +574,7 @@ impl RNodeConfig {
             preamble_length: self.preamble_length,
             crc_enabled: self.crc_enabled,
             implicit_header: self.implicit_header,
-            ldro: self.should_enable_ldro(),
+            ldro: Some(self.should_enable_ldro()),
         }
     }
 }
@@ -830,6 +827,7 @@ impl RNodeHandler {
                     self.config.bandwidth = u32::from_be_bytes([
                         frame.data[0], frame.data[1], frame.data[2], frame.data[3]
                     ]);
+                    self.config.ldro = self.config.should_enable_ldro();
                     self.config_dirty = true;
                 }
                 KissFrame::command_frame(RNodeCommand::Bandwidth, &self.config.bandwidth.to_be_bytes())
@@ -1768,6 +1766,18 @@ impl RNodeHandler {
         }
     }
 
+    /// The host is gone: stop showing its picture. True if one was shown.
+    pub fn drop_external_framebuffer(&mut self) -> bool {
+        core::mem::take(&mut self.ext.ext_fb)
+    }
+
+    /// Raw data rate with the current parameters, bits per second.
+    pub fn bitrate_bps(&self) -> u32 {
+        let c = &self.config;
+        let bits = c.spreading_factor as u64 * c.bandwidth as u64 * 4;
+        (bits / (c.coding_rate.max(5) as u64) >> c.spreading_factor) as u32
+    }
+
     /// CMD_BT_PIN: tell a host on the cable which PIN to enter.
     pub fn indicate_bt_pin(&mut self, pin: u32) {
         kiss_encode_into(&mut self.ext.out, cmd::BT_PIN, &pin.to_be_bytes());
@@ -2372,16 +2382,52 @@ mod tests {
         assert!(!config.should_enable_ldro());
 
 
-        config.spreading_factor = 11;
-        assert!(config.should_enable_ldro());
+        // (sf, bandwidth, on?) worked out from RNode firmware 1.86.
+        for (sf, bw, on) in [
+            (10, 125_000, false),
+            (11, 125_000, false),
+            (12, 125_000, true),
+            (11, 250_000, false),
+            (12, 250_000, false),
+            (12, 500_000, false),
+            (10, 62_500, false),
+            (11, 62_500, true),
+            (9, 31_250, false),
+            (10, 31_250, true),
+        ] {
+            config.spreading_factor = sf;
+            config.bandwidth = bw;
+            assert_eq!(config.should_enable_ldro(), on, "SF{sf} {bw} Hz");
+        }
+    }
 
+    #[test]
+    fn ldro_follows_whichever_parameter_the_host_sets_last() {
+        let set = |h: &mut RNodeHandler, c: u8, d: &[u8]| {
+            let mut f = KissFrame::new(c);
+            f.data.extend_from_slice(d).unwrap();
+            h.process_frame(&f);
+        };
+        let mut h = RNodeHandler::new();
+        // RNS order: bandwidth, then spreading factor.
+        set(&mut h, 0x02, &125_000u32.to_be_bytes());
+        set(&mut h, 0x04, &[11]);
+        assert!(!h.config().ldro);
+        // Bandwidth last must be followed too.
+        set(&mut h, 0x02, &62_500u32.to_be_bytes());
+        assert!(h.config().ldro);
+        set(&mut h, 0x02, &125_000u32.to_be_bytes());
+        assert!(!h.config().ldro);
+    }
 
-        config.spreading_factor = 12;
-        assert!(config.should_enable_ldro());
-
-
-        config.bandwidth = 500_000;
-        assert!(!config.should_enable_ldro());
+    #[test]
+    fn host_picture_goes_away_with_the_host() {
+        let mut h = RNodeHandler::new();
+        h.ext.ext_fb = true;
+        assert!(h.external_framebuffer().is_some());
+        assert!(h.drop_external_framebuffer());
+        assert!(h.external_framebuffer().is_none());
+        assert!(!h.drop_external_framebuffer());
     }
 
     #[test]

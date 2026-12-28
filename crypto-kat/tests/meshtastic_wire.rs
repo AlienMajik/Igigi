@@ -4,7 +4,7 @@
 //! message when a known field arrives with the wrong wire type, while
 //! desktop protobuf libraries silently shelve it as an "unknown field".
 //! That asymmetry hid a live interop bug: Data.dest/source were varint-
-//! encoded (schema says fixed32) and every LunarCore transmission was
+//! encoded (schema says fixed32) and every Igigi transmission was
 //! dropped by real nodes with "Invalid protobufs (bad psk?)".
 //!
 //! These tests walk the actual encoder output and assert every tag matches

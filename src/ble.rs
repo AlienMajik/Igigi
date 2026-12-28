@@ -1,4 +1,4 @@
-//! BLE transport for LunarCore.
+//! BLE transport for Igigi.
 //!
 //! Exposes two GATT services simultaneously so all supported apps can connect:
 //!  - Nordic UART Service (NUS): used by MeshCore companion apps and RNode/Reticulum
@@ -279,7 +279,7 @@ impl BleManager {
         ble_svc_gap_init();
         ble_svc_gatt_init();
 
-        ::log::info!("[BLE] registering LunarCore services...");
+        ::log::info!("[BLE] registering Igigi services...");
         register_services()?;
         nimble_glue::store_init();
 
@@ -305,7 +305,7 @@ impl BleManager {
     /// look like an RNode to be found: name "RNode XXXX", the Nordic UART
     /// service in the advertisement itself, and PIN pairing with bonding
     /// (Reticulum and Columba only use bonded devices). It gets its own
-    /// address so a phone keeps "RNode XXXX" and "LunarCore" apart.
+    /// address so a phone keeps "RNode XXXX" and "Igigi" apart.
     /// Advertising restarts with the new identity from the main loop.
     pub fn set_profile(&mut self, name: &str, rnode: bool) {
         if !self.initialized {
@@ -441,11 +441,11 @@ impl BleManager {
                 let state = BLE_STATE.borrow(cs).borrow();
                 let name: heapless::String<32> = if let Some(s) = state.as_ref() {
                     core::str::from_utf8(&s.device_name[..s.device_name_len])
-                        .unwrap_or("LunarCore")
+                        .unwrap_or("Igigi")
                         .try_into()
                         .unwrap_or_default()
                 } else {
-                    "LunarCore".try_into().unwrap_or_default()
+                    "Igigi".try_into().unwrap_or_default()
                 };
                 if RNODE_PROFILE.load(Ordering::SeqCst) {
                     (build_rnode_adv_data(), build_rnode_scan_rsp(&name))
@@ -1368,7 +1368,7 @@ mod tests {
 
     #[test]
     fn test_adv_data_builder() {
-        let data = build_adv_data("LunarCore");
+        let data = build_adv_data("Igigi");
         assert!(data.len() <= MAX_ADV_DATA);
         assert_eq!(data[0], 0x02);
         assert_eq!(data[1], 0x01);
@@ -1380,7 +1380,7 @@ mod tests {
 
     #[test]
     fn test_scan_rsp_builder() {
-        let data = build_scan_rsp("LunarCore");
+        let data = build_scan_rsp("Igigi");
         assert!(data.len() <= MAX_SCAN_RSP);
         assert_eq!(data[0], 17);
         assert_eq!(data[1], 0x06);

@@ -1,4 +1,4 @@
-//! Known-answer tests for LunarCore's curve25519 field arithmetic.
+//! Known-answer tests for Igigi's curve25519 field arithmetic.
 //!
 //! Purpose: prove the i128 -> i64 accumulator change in Fe::mul / carry_mul is
 //! output-identical and still RFC-correct. Vectors are from RFC 8032 (Ed25519)

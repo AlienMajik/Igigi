@@ -1,5 +1,5 @@
 # RNS instance for the REAL RNode board (the second Heltec V4).
-# Radio params must be IDENTICAL to tools/rnsconfig/config (the LunarCore
+# Radio params must be IDENTICAL to tools/rnsconfig/config (the Igigi
 # instance) or the two nodes won't hear each other.
 [reticulum]
   enable_transport = False

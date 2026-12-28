@@ -1,6 +1,15 @@
-# LunarCore
+# Igigi
 
 Multi-protocol mesh firmware for the Heltec WiFi LoRa 32 **V4** (ESP32-S3 + SX1262 + RF front-end module).
+
+
+## Power
+
+- **Off:** hold PRG for the menu, short-press down to *Power off*, hold to
+  select. **On:** press RST.
+- The battery percentage is at the top right of every page; a bolt means a
+  computer is connected on USB. `PWR` means no battery is fitted.
+- The LED stays dark apart from a short blip per packet.
 
 ## Protocols
 
@@ -22,7 +31,7 @@ to wait for and no reset: close Meshtastic, open MeshCore, and it follows.
 | BLE — Meshtastic service | Meshtastic phone apps (toRadio/fromRadio/fromNum) |
 | BLE — Nordic UART Service | MeshCore app (one companion frame per write) or Reticulum/Sideband (KISS stream) |
 
-The device advertises as **LunarCore** with both BLE services, so all three
+The device advertises as **Igigi** with both BLE services, so all three
 apps find it.
 
 | | Meshtastic | MeshCore | Reticulum |
@@ -46,7 +55,7 @@ button drives it:
 
 ### Reticulum apps (Columba, MeshChatX, Sideband, `rnsd`)
 
-In Reticulum mode LunarCore presents itself as a **Heltec LoRa32 V4 RNode,
+In Reticulum mode Igigi presents itself as a **Heltec LoRa32 V4 RNode,
 firmware 1.86**: `rnodeconf --info` identifies it, and the host gets the same
 channel statistics, airtime limits, CSMA and battery reports a real RNode sends.
 
@@ -63,11 +72,11 @@ channel statistics, airtime limits, CSMA and battery reports a real RNode sends.
   3. In the app choose the paired device (RNS config: `port = ble://RNode XXXX`).
 - `AT+BT` shows the Bluetooth name and paired count, `AT+BTPAIR` shows a PIN,
   `AT+BTUNPAIR` forgets all paired devices. `rnodeconf -p` also starts pairing.
-- In the other two modes the board advertises as `LunarCore`, as before, on a
+- In the other two modes the board advertises as `Igigi`, as before, on a
   different Bluetooth address — so a phone keeps the two apart.
 
 A host can store radio settings on the board (`rnodeconf --tnc ...`); they are
-restored at boot. LunarCore's identity and firmware cannot be rewritten by
+restored at boot. Igigi's identity and firmware cannot be rewritten by
 RNode tools: `rnodeconf --autoinstall`/`--update` must not be used (see below),
 and the "device signature unverified" notice is expected for any RNode not
 signed by its vendor.
@@ -77,7 +86,7 @@ signed by its vendor.
 Checked on a real Heltec V4 with each project's own client software over USB
 (`tools/apptest.sh`): the Meshtastic CLI, the MeshCore Python library, and a
 real Reticulum instance each connect, configure and transmit, back to back with
-no reset. MeshCore packets produced by LunarCore are also decoded and
+no reset. MeshCore packets produced by Igigi are also decoded and
 signature-checked by an independent MeshCore decoder. Meshtastic and Reticulum
 were earlier proven over the air against stock firmware (see STATUS.md).
 
@@ -89,11 +98,11 @@ Not yet checked: anything over **Bluetooth** since v1.3.0 — including the new 
 
 ### Do not use the apps' firmware updaters
 
-LunarCore is its own firmware that speaks these protocols; it is not a build of
+Igigi is its own firmware that speaks these protocols; it is not a build of
 Meshtastic, MeshCore or RNode. If an app offers to "update firmware", decline —
-that would replace LunarCore with the stock firmware. Update by flashing a new
-LunarCore build. `tools/upstream_check.py` reports when one of the three
-projects has released something newer than LunarCore was last checked against.
+that would replace Igigi with the stock firmware. Update by flashing a new
+Igigi build. `tools/upstream_check.py` reports when one of the three
+projects has released something newer than Igigi was last checked against.
 
 ## Hardware (Heltec WiFi LoRa 32 V4)
 
@@ -108,7 +117,7 @@ Put the board in download mode if needed (hold PRG/BOOT while pressing RST), the
 
 ```bash
 pip install esptool
-esptool.py --chip esp32s3 -p /dev/ttyACM0 write_flash 0x0 lunarcore-esp32s3-v1.2.0.bin
+esptool.py --chip esp32s3 -p /dev/ttyACM0 write_flash 0x0 igigi-esp32s3.bin
 ```
 
 ## Build from source
@@ -117,7 +126,7 @@ esptool.py --chip esp32s3 -p /dev/ttyACM0 write_flash 0x0 lunarcore-esp32s3-v1.2
 espup install
 . ~/export-esp.sh
 cargo build --release
-espflash flash --partition-table partitions.csv --after watchdog-reset target/xtensa-esp32s3-espidf/release/lunarcore
+espflash flash --partition-table partitions.csv --after watchdog-reset target/xtensa-esp32s3-espidf/release/igigi
 ```
 
 Use `--after watchdog-reset`: on native-USB (USB-Serial-JTAG) boards a plain RTS
@@ -129,7 +138,7 @@ protocol frames; it stays muted for as long as the app session lasts.
 
 ### Linux host note (important)
 
-ModemManager probes new serial devices with AT commands — which LunarCore answers,
+ModemManager probes new serial devices with AT commands — which Igigi answers,
 so ModemManager may claim the board as a modem and interfere. Tell it to ignore
 Espressif devices:
 
@@ -155,6 +164,13 @@ Type `AT` commands over USB, UART or BLE NUS (`AT+HELP` lists them). `AT+MODE` s
 active mesh, `AT+MODE=1|2|3` selects Meshtastic / MeshCore / Reticulum, `AT+MCINFO` shows the
 MeshCore identity, `AT+RN` the Reticulum radio, `AT+BT` the Bluetooth state. The console also works between app sessions: pause a second, then type.
 
-## License
+## Credits and license
 
-MIT
+Igigi is MIT licensed (see `LICENSE`). It is based on
+[LunarCore](https://github.com/STCisGOOD/lunarcore) (MIT, Copyright (c) 2026).
+The MeshCore node is a port of
+[MeshCore](https://github.com/meshcore-dev/MeshCore) (MIT, Copyright (c) 2025
+Scott Powell / rippleradios.com). Behaviour of Meshtastic and RNode firmware
+(both GPL-3.0) was matched by reading their sources.
+
+Not affiliated with or endorsed by Meshtastic, MeshCore or Reticulum.

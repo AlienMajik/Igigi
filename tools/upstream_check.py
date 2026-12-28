@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Has MeshCore / Meshtastic / Reticulum released something newer than what
-LunarCore was last checked against?
+Igigi was last checked against?
 
-LunarCore does not contain those projects' firmware -- it re-implements their
+Igigi does not contain those projects' firmware -- it re-implements their
 protocols -- so there is nothing to download and install from them. What an
 upstream release can do is change a protocol detail. This script tells you
 when to look: it compares the newest upstream release tags with the versions

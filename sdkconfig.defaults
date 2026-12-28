@@ -1,4 +1,4 @@
-# === Heltec V4 LunarCore sdkconfig ===
+# === Heltec V4 Igigi sdkconfig ===
 CONFIG_IDF_TARGET="esp32s3"
 
 # Primary console on UART0 (header pins); secondary console mirrors logs to

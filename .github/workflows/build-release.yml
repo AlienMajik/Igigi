@@ -49,20 +49,20 @@ jobs:
       - name: Create merged firmware binary
         run: |
           espflash save-image --chip esp32s3 --merge \
-            target/xtensa-esp32s3-espidf/release/lunarcore \
-            lunarcore-esp32s3.bin
+            target/xtensa-esp32s3-espidf/release/igigi \
+            igigi-esp32s3.bin
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: lunarcore-esp32s3
-          path: lunarcore-esp32s3.bin
+          name: igigi-esp32s3
+          path: igigi-esp32s3.bin
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: lunarcore-esp32s3.bin
+          files: igigi-esp32s3.bin
           generate_release_notes: true
           body: |
             ## Flash Instructions
@@ -71,7 +71,7 @@ jobs:
 
             **Flash the firmware:**
             ```bash
-            esptool.py --chip esp32s3 -p PORT write_flash 0x0 lunarcore-esp32s3.bin
+            esptool.py --chip esp32s3 -p PORT write_flash 0x0 igigi-esp32s3.bin
             ```
 
             Replace `PORT` with your serial port:

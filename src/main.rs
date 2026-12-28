@@ -24,7 +24,7 @@ use esp_idf_hal::spi::{SpiDeviceDriver, SpiDriverConfig};
 use esp_idf_hal::i2c::{I2cConfig, I2cDriver};
 use esp_idf_hal::uart::UartDriver;
 use esp_idf_hal::adc::attenuation::DB_2_5;
-use esp_idf_hal::adc::oneshot::config::AdcChannelConfig;
+use esp_idf_hal::adc::oneshot::config::{AdcChannelConfig, Calibration};
 use esp_idf_hal::adc::oneshot::{AdcDriver, AdcChannelDriver};
 
 use display::StatusDisplay;
@@ -65,22 +65,22 @@ pub enum DecryptResult {
     },
 }
 
-const FIRMWARE_VERSION: &str = "LunarCore v1.5.1";
+const FIRMWARE_VERSION: &str = "Igigi v1.6.0";
 const BAUD_RATE: u32 = 115200;
 const RX_BUFFER_SIZE: usize = 512;
 const DEFAULT_FREQUENCY: u32 = 915_000_000;
 // Heltec V4: high-resistance divider behind ADC_CTRL (GPIO37, active HIGH),
-// read at 2.5dB attenuation (~1250mV full scale). Effective multiplier from
+// read at 2.5dB attenuation. The ADC driver returns millivolts. Effective multiplier from
 // the Meshtastic heltec_v4 variant: 4.9 * 1.045.
 const BATTERY_DIVIDER_RATIO: f32 = 4.9 * 1.045;
-const ADC_VREF_MV: u32 = 1250;
-const ADC_MAX_VALUE: u32 = 4095;
 const BATTERY_LOW_MV: u32 = 3400;
 const BATTERY_CRITICAL_MV: u32 = 3200;
 const WATCHDOG_TIMEOUT_SEC: u32 = 30;
-const LED_BLINK_IDLE: u32 = 2000;
-const LED_BLINK_ACTIVE: u32 = 500;
-const LED_BLINK_ERROR: u32 = 100;
+/// The LED is off except for a blip per packet, at most five a second, and
+/// one every 30 s when the battery is nearly empty.
+const LED_BLIP_MS: u32 = 20;
+const LED_GAP_MS: u32 = 200;
+const LED_LOW_BATTERY_MS: u32 = 30_000;
 
 const PIN_SPI_MOSI: i32 = 10;
 const PIN_SPI_MISO: i32 = 11;
@@ -279,13 +279,18 @@ impl BatteryState {
         }
     }
 
-    fn update(&mut self, adc_value: u32) {
-        let vadc_mv = (adc_value * ADC_VREF_MV) / ADC_MAX_VALUE;
-        self.voltage_mv = ((vadc_mv as f32) * BATTERY_DIVIDER_RATIO) as u32;
+    /// `adc_mv` is the voltage at the pin, in millivolts.
+    fn update(&mut self, adc_mv: u32) {
+        self.voltage_mv = ((adc_mv as f32) * BATTERY_DIVIDER_RATIO) as u32;
         self.percentage = Self::voltage_to_percentage(self.voltage_mv);
         self.is_low = self.voltage_mv < BATTERY_LOW_MV;
         self.is_critical = self.voltage_mv < BATTERY_CRITICAL_MV;
         self.is_charging = self.voltage_mv > 4200;
+    }
+
+    /// Without a cell the pin reads far below any Li-ion voltage.
+    fn has_cell(&self) -> bool {
+        self.voltage_mv > 2_500
     }
 
     fn voltage_to_percentage(mv: u32) -> u8 {
@@ -367,61 +372,39 @@ impl Stats {
 
 struct LedController {
     is_on: bool,
-    last_toggle: u32,
-    interval_ms: u32,
-    blink_count: u8,
-    remaining: u8,
+    pending: bool,
+    low_battery: bool,
+    since: u32,
 }
 
 impl LedController {
     fn new() -> Self {
-        Self {
-            is_on: false,
-            last_toggle: 0,
-            interval_ms: LED_BLINK_IDLE,
-            blink_count: 0,
-            remaining: 0,
-        }
+        Self { is_on: false, pending: false, low_battery: false, since: 0 }
     }
 
-    fn set_idle(&mut self) {
-        self.interval_ms = LED_BLINK_IDLE;
-        self.blink_count = 0;
+    /// One short blip for a packet or command. The LED is dark otherwise.
+    fn blip(&mut self) {
+        self.pending = true;
     }
 
-    fn set_active(&mut self) {
-        self.interval_ms = LED_BLINK_ACTIVE;
-        self.blink_count = 0;
-    }
-
-    fn set_error(&mut self) {
-        self.interval_ms = LED_BLINK_ERROR;
-        self.blink_count = 0;
-    }
-
-    fn flash(&mut self, count: u8) {
-        self.blink_count = count;
-        self.remaining = count * 2;
-        self.interval_ms = 100;
-    }
-
-    fn update(&mut self, current_time: u32) -> bool {
-        if current_time.wrapping_sub(self.last_toggle) >= self.interval_ms {
-            self.last_toggle = current_time;
-            if self.blink_count > 0 {
-                if self.remaining > 0 {
-                    self.remaining -= 1;
-                    self.is_on = !self.is_on;
-                    return true;
-                } else {
-                    self.set_idle();
-                }
-            } else {
-                self.is_on = !self.is_on;
-                return true;
+    /// Returns true when the pin has to change.
+    fn update(&mut self, now: u32) -> bool {
+        let elapsed = now.wrapping_sub(self.since);
+        if self.is_on {
+            if elapsed < LED_BLIP_MS {
+                return false;
             }
+            self.is_on = false;
+        } else if self.pending && elapsed >= LED_GAP_MS
+            || self.low_battery && elapsed >= LED_LOW_BATTERY_MS
+        {
+            self.pending = false;
+            self.is_on = true;
+        } else {
+            return false;
         }
-        false
+        self.since = now;
+        true
     }
 }
 
@@ -536,6 +519,12 @@ fn fem_gain_table() -> &'static [i8; 22] {
     }
 }
 
+/// Receive gain of the front end. RNode firmware takes it off every signal
+/// level it reports, so a Reticulum host sees the level at the antenna.
+fn lna_gain_db() -> i16 {
+    if FEM_TYPE.load(Ordering::Relaxed) == 2 { 21 } else { 17 }
+}
+
 /// SX1262 output level that puts `antenna_dbm` on the antenna, exactly as
 /// stock firmware picks it (asking for more than the amplifier can give
 /// drives it at its 22 dBm maximum).
@@ -611,7 +600,7 @@ struct LastMsg {
     count: u32,
 }
 
-struct LunarCore<SPI, NSS, RESET, BUSY, DIO1, CTX = sx1262::NoFemCtx> {
+struct Igigi<SPI, NSS, RESET, BUSY, DIO1, CTX = sx1262::NoFemCtx> {
     radio: Sx1262<SPI, NSS, RESET, BUSY, DIO1, CTX>,
     router: ProtocolRouter,
     meshcore_parser: FrameParser,
@@ -685,7 +674,12 @@ struct LunarCore<SPI, NSS, RESET, BUSY, DIO1, CTX = sx1262::NoFemCtx> {
     rn_noise_acc: i32,
     rn_last_rssi: i16,
     rn_rssi_at: u32,
+    /// Signal history for the Reticulum screen: bar lengths, oldest at `rn_wf_at`.
+    rn_wf: [u8; ui::WF_ROWS],
+    rn_wf_at: usize,
     /// A pop-up the main loop should show: title, text, milliseconds.
+    /// Switch off; non-zero: come back by itself after that many seconds.
+    power_off: Option<u32>,
     ui_note: Option<(heapless::String<21>, heapless::String<64>, u32)>,
     /// Set when the Reticulum host drew to the screen.
     rn_fb_dirty: bool,
@@ -701,7 +695,7 @@ struct LunarCore<SPI, NSS, RESET, BUSY, DIO1, CTX = sx1262::NoFemCtx> {
     pending_relay_due: u32,
 }
 
-impl<SPI, NSS, RESET, BUSY, DIO1, CTX, E> LunarCore<SPI, NSS, RESET, BUSY, DIO1, CTX>
+impl<SPI, NSS, RESET, BUSY, DIO1, CTX, E> Igigi<SPI, NSS, RESET, BUSY, DIO1, CTX>
 where
     SPI: embedded_hal::spi::SpiDevice<Error = E>,
     NSS: embedded_hal::digital::OutputPin,
@@ -825,6 +819,9 @@ where
             rn_noise_acc: 0,
             rn_last_rssi: -120,
             rn_rssi_at: 0,
+            rn_wf: [0; ui::WF_ROWS],
+            rn_wf_at: 0,
+            power_off: None,
             ui_note: None,
             rn_fb_dirty: false,
             ble_profile_stale: true,
@@ -839,13 +836,13 @@ where
         &self.identity
     }
 
-    fn update_battery(&mut self, adc_value: u32) {
-        self.battery.update(adc_value);
-        // Under 2.5 V there is no cell on the connector at all (USB power).
-        if self.battery.is_critical && self.battery.voltage_mv > 2_500 {
-            self.led.set_error();
+    fn update_battery(&mut self, adc_mv: u32) {
+        self.battery.update(adc_mv);
+        let has_cell = self.battery.has_cell();
+        self.led.low_battery = has_cell && self.battery.is_critical;
+        if has_cell && self.battery.is_critical {
             log::warn!("Battery critical: {}mV", self.battery.voltage_mv);
-        } else if self.battery.is_low && self.battery.voltage_mv > 2_500 {
+        } else if has_cell && self.battery.is_low {
             log::info!("Battery low: {}mV ({}%)", self.battery.voltage_mv, self.battery.percentage);
         }
     }
@@ -881,6 +878,9 @@ where
         self.meshcore_parser.reset();
         self.meshtastic.reset_parser();
         self.rnode.reset_parser();
+        if self.rnode.drop_external_framebuffer() {
+            self.rn_fb_dirty = true;
+        }
         self.at_buffer.clear();
         self.mc_usb.reset();
         self.sniffer.set_framing(Framing::None, &[]);
@@ -963,12 +963,13 @@ where
         if irq & (sx1262::irq::RX_DONE | sx1262::irq::CRC_ERR | sx1262::irq::HEADER_ERR | sx1262::irq::TIMEOUT) != 0 {
             self.air_busy_until = now;
         } else if irq & sx1262::irq::HEADER_VALID != 0 {
-            // A real frame: hold off for a typical packet (capped).
-            let ms = ((sym_us * 120) / 1000).min(4000) as u32;
+            // A real frame: hold off until it ends (the flags above), at
+            // most as long as the longest packet lasts -- 7 s at SF11/125.
+            let ms = self.airtime_ms(255);
             self.air_busy_until = now.wrapping_add(ms);
         } else if irq & sx1262::irq::PREAMBLE_DETECTED != 0 {
             // Might be noise: only wait long enough for a header to show.
-            let ms = ((sym_us * 40) / 1000).min(1500) as u32;
+            let ms = ((sym_us * 40) / 1000).min(4000) as u32;
             self.air_busy_until = now.wrapping_add(ms);
         }
     }
@@ -1079,7 +1080,7 @@ where
         let data = self.pending_relay.take().unwrap();
         if self.mt_transmit(&data, now) {
             self.relay_count += 1;
-            self.led.flash(3);
+            self.led.blip();
             log::info!("Relayed packet ({} bytes), total relays: {}", data.len(), self.relay_count);
         }
     }
@@ -1114,6 +1115,8 @@ where
             write_u32(uart, self.stats.tx_packets);
             let _ = uart.write(b" RX: ");
             write_u32(uart, self.stats.rx_packets);
+            let _ = uart.write(b" Errors: ");
+            write_u32(uart, self.stats.rx_errors);
             let _ = uart.write(b"\r\n");
             let _ = uart.write(b"OK\r\n");
         } else if cmd.starts_with(b"AT+NODEID") {
@@ -1178,6 +1181,12 @@ where
             } else {
                 let _ = uart.write(b"ERROR: Invalid power\r\n");
             }
+        } else if cmd.starts_with(b"AT+POWEROFF") {
+            // AT+POWEROFF=n comes back by itself after n seconds.
+            let secs = cmd[11..].iter().filter(|c| c.is_ascii_digit())
+                .fold(0u32, |a, c| a.saturating_mul(10).saturating_add((c - b'0') as u32));
+            let _ = uart.write(b"Switching off\r\nOK\r\n");
+            self.power_off = Some(secs);
         } else if cmd.starts_with(b"AT+RESET") {
             if self.radio.init().is_ok() {
                 let _ = uart.write(b"OK\r\n");
@@ -1265,7 +1274,7 @@ where
                 let _ = uart.write(self.rnode_ble_name().as_bytes());
                 let _ = uart.write(b" (Reticulum, PIN pairing)");
             } else {
-                let _ = uart.write(b"LunarCore");
+                let _ = uart.write(self.ble_name("Igigi").as_bytes());
             }
             let _ = uart.write(b"\r\nPaired devices: ");
             write_u32(uart, self.ble.bond_count());
@@ -1285,8 +1294,9 @@ where
             write_u32(uart, c.coding_rate as u32);
             let _ = uart.write(b" ");
             write_i16(uart, c.tx_power as i16);
-            let _ = uart.write(b" dBm\r\nNoise floor: ");
-            write_i16(uart, self.rn_noise_floor);
+            let _ = uart.write(if c.ldro { b" dBm LDRO on" } else { b" dBm LDRO off" });
+            let _ = uart.write(b"\r\nNoise floor: ");
+            write_i16(uart, self.rn_noise_floor - lna_gain_db());
             let _ = uart.write(b" dBm  TX queue: ");
             write_u32(uart, self.rn_txq.len() as u32);
             let _ = uart.write(b"  Saved config: ");
@@ -1363,6 +1373,7 @@ where
             let _ = uart.write(b" AT+FEM - Front-end chip and LNA state\r\n");
             let _ = uart.write(b" AT+AGC - Reset receiver gain control\r\n");
             let _ = uart.write(b" AT+RESET - Reset radio\r\n");
+            let _ = uart.write(b" AT+POWEROFF - Switch off (RST button turns it on)\r\n");
             let _ = uart.write(b" AT+SWITCH - End session, listen for apps\r\n");
             let _ = uart.write(b" AT+MODE - Show radio mode\r\n");
             let _ = uart.write(b" AT+MODE=n - 1 Meshtastic 2 MeshCore 3 Reticulum\r\n");
@@ -1618,7 +1629,7 @@ where
                     preamble_length: 16,
                     crc_enabled: true,
                     implicit_header: false,
-                    ldro: false,
+                    ldro: None,
                 }
             }
             // Meshtastic: region, preset and frequency slot from the saved
@@ -1643,7 +1654,7 @@ where
                     preamble_length: 16,
                     crc_enabled: true,
                     implicit_header: false,
-                    ldro: false,
+                    ldro: None,
                 }
             }
             Protocol::RNode => {
@@ -1658,10 +1669,9 @@ where
                     preamble_length: cfg.preamble_length,
                     crc_enabled: cfg.crc_enabled,
                     implicit_header: cfg.implicit_header,
-                    // Tracks the host-commanded value; the SF setter also
-                    // recomputes it via should_enable_ldro() (symbol time
-                    // >= 16 ms), matching RNode firmware.
-                    ldro: cfg.ldro,
+                    // RNode's own rule (see should_enable_ldro), which
+                    // differs from RadioLib's at 16.384 ms symbols.
+                    ldro: Some(cfg.ldro),
                 }
             }
             _ => return,
@@ -1898,7 +1908,7 @@ where
         if self.mode == Mode::MeshCore && !self.air_is_busy(now) {
             if let Some(raw) = self.meshcore.poll_tx(now) {
                 if self.radio_send(&raw) {
-                    self.led.flash(1);
+                    self.led.blip();
                 }
             }
         }
@@ -2127,10 +2137,14 @@ where
 
     /// Name this device advertises under in Reticulum mode.
     fn rnode_ble_name(&self) -> heapless::String<16> {
+        self.ble_name("RNode")
+    }
+
+    /// Bluetooth name with the end of the node ID, so two boards differ.
+    fn ble_name(&self, prefix: &str) -> heapless::String<16> {
         use core::fmt::Write;
         let mut n: heapless::String<16> = heapless::String::new();
-        let id = self.identity.node_id;
-        let _ = write!(n, "RNode {:02X}{:02X}", (id >> 8) as u8, id as u8);
+        let _ = write!(n, "{} {:04X}", prefix, self.identity.node_id & 0xFFFF);
         n
     }
 
@@ -2167,6 +2181,7 @@ where
         self.rn_rssi_at = now;
         if let Ok(r) = self.radio.get_rssi() {
             self.rn_last_rssi = r;
+            self.rn_wf_push(ui::wf_bar(r - lna_gain_db()));
             if !self.air_is_busy(now) {
                 if self.rn_noise_acc == 0 {
                     self.rn_noise_acc = r as i32 * 16;
@@ -2179,6 +2194,11 @@ where
         self.meshcore.stats.noise_floor = self.rn_noise_floor;
     }
 
+    fn rn_wf_push(&mut self, v: u8) {
+        self.rn_wf[self.rn_wf_at] = v;
+        self.rn_wf_at = (self.rn_wf_at + 1) % ui::WF_ROWS;
+    }
+
     /// Reticulum housekeeping: channel measurements, the reports RNode
     /// firmware pushes to its host, and the transmit queue.
     #[inline(never)]
@@ -2188,12 +2208,12 @@ where
         }
         self.rnode.set_now(now);
         let busy = self.air_is_busy(now);
-        self.rnode.set_channel_rssi(self.rn_last_rssi, self.rn_noise_floor);
+        let lna = lna_gain_db();
+        self.rnode.set_channel_rssi(self.rn_last_rssi - lna, self.rn_noise_floor - lna);
         let mv = self.battery.voltage_mv;
         self.rnode.set_battery_voltage(mv.min(u16::MAX as u32) as u16);
-        // 1 discharging, 2 charging (USB power: the divider reads outside
-        // a cell's range), as RNode firmware reports it.
-        self.rnode.set_battery_state(if mv < 2500 || mv > 4250 { 2 } else { 1 });
+        // 1 discharging, 2 charging, as RNode firmware reports it.
+        self.rnode.set_battery_state(if !self.battery.has_cell() || usb_host_present() { 2 } else { 1 });
 
         let attached = self.serial_protocol == Protocol::RNode;
         if attached && self.rnode.is_online() {
@@ -2251,6 +2271,9 @@ where
         }
         if ok {
             self.stats.tx_packets += 1;
+            for _ in 0..3 {
+                self.rn_wf_push(ui::WF_TX);
+            }
         } else {
             self.stats.tx_errors += 1;
         }
@@ -2509,7 +2532,7 @@ where
                 // Only while the host has the radio switched on: RNode
                 // firmware is silent otherwise.
                 if self.serial_protocol == Protocol::RNode && self.rnode.is_online() {
-                    if let Some(frame) = self.rnode.process_lora_packet(data, rssi, snr) {
+                    if let Some(frame) = self.rnode.process_lora_packet(data, rssi - lna_gain_db(), snr) {
                         let mut stats: Vec<u8, 16> = Vec::new();
                         if let Some(f) = self.rnode.rssi_frame() {
                             let _ = stats.extend_from_slice(&f.encode());
@@ -2587,7 +2610,7 @@ where
         let tx = self.mt_air.air_util_tx(now);
         // No cell on the JST connector reads well under a volt: report
         // "powered" (101) the way stock does.
-        let has_battery = self.battery.voltage_mv > 2_500;
+        let has_battery = self.battery.has_cell();
         let m = &mut self.meshtastic.metrics;
         m.channel_utilization = cu;
         m.air_util_tx = tx;
@@ -2607,6 +2630,27 @@ where
         self.meshtastic.db.dirty = false;
         self.meshtastic.db.dirty_new = false;
         self.mt_nodes_saved_at = now;
+    }
+
+    /// Write everything that is normally saved lazily.
+    fn save_all(&mut self, now: u32) {
+        nvs::set_blob(NVS_KEY_MT_CFG, &self.meshtastic.settings.to_blob());
+        if self.meshtastic.owner_dirty {
+            nvs::set_blob(NVS_KEY_MT_OWNER, &self.meshtastic.owner_blob());
+        }
+        if self.meshtastic.db.dirty || self.meshtastic.db.dirty_new {
+            self.mt_save_nodes(now);
+        }
+        nvs::set_blob(NVS_KEY_MC_PREFS, &self.meshcore.prefs_blob());
+        if self.meshcore.channels_dirty {
+            nvs::set_blob(NVS_KEY_MC_CHANNELS, &self.meshcore.channels_blob());
+        }
+        if self.meshcore.contacts_dirty_at.is_some() {
+            nvs::set_blob(NVS_KEY_MC_CONTACTS, &self.meshcore.contacts_blob());
+        }
+        if self.meshcore.advert_blobs_dirty_at.is_some() {
+            nvs::set_bulk_blob(NVS_KEY_MC_ADVERTS, &self.meshcore.advert_blobs_blob());
+        }
     }
 
     /// Room for more FromRadio frames on the link to the app?
@@ -2779,7 +2823,7 @@ where
             Some(meshtastic::reliable::Due::Resend(frame)) => {
                 log::info!("[MT] no ack yet, sending again ({} bytes)", frame.len());
                 if self.mt_transmit(&frame, now) {
-                    self.led.flash(1);
+                    self.led.blip();
                 }
                 return;
             }
@@ -2800,7 +2844,7 @@ where
         {
             let (_, pkt) = self.mt_out.swap_remove(i);
             if self.mt_transmit(&pkt, now) {
-                self.led.flash(1);
+                self.led.blip();
             }
         }
     }
@@ -3041,6 +3085,41 @@ fn feed_watchdog() {
     }
 }
 
+/// A computer is on the USB port. A plain charger cannot be told apart.
+fn usb_host_present() -> bool {
+    unsafe { esp_idf_sys::usb_serial_jtag_is_connected() }
+}
+
+/// Pins held at a fixed level while switched off: display and antenna supply
+/// off (36 is active low), amplifier off, battery divider off, LED off, radio
+/// not selected (a falling edge there would wake it).
+const OFF_PINS: [(i32, u32); 7] = [(36, 1), (7, 0), (2, 0), (46, 0), (37, 0), (35, 0), (8, 1)];
+
+/// Deep sleep. Only RST ends it, or the timer when `wake_s` is not 0.
+fn deep_sleep(wake_s: u32) -> ! {
+    unsafe {
+        for (pin, level) in OFF_PINS {
+            esp_idf_sys::gpio_set_level(pin, level);
+            esp_idf_sys::gpio_hold_en(pin);
+        }
+        esp_idf_sys::gpio_deep_sleep_hold_en();
+        if wake_s > 0 {
+            esp_idf_sys::esp_sleep_enable_timer_wakeup(wake_s as u64 * 1_000_000);
+        }
+        esp_idf_sys::esp_deep_sleep_start()
+    }
+}
+
+/// Undo `deep_sleep`'s pin holds; they outlast a timer wake-up.
+fn release_held_pins() {
+    unsafe {
+        esp_idf_sys::gpio_deep_sleep_hold_dis();
+        for (pin, _) in OFF_PINS {
+            esp_idf_sys::gpio_hold_dis(pin);
+        }
+    }
+}
+
 fn format_battery<'a>(battery: &BatteryState, buf: &'a mut [u8; 32]) -> &'a str {
     let mut idx = 0;
     let prefix = b"Battery: ";
@@ -3163,6 +3242,7 @@ fn main() -> ! {
 }
 
 fn run_lunarcore() -> ! {
+    release_held_pins();
     let peripherals = Peripherals::take().unwrap();
 
     // Bring up serial I/O first so init logs are visible on the USB-C monitor.
@@ -3294,7 +3374,7 @@ fn run_lunarcore() -> ! {
         Err(e) => log::error!("[INIT] SX1262 FAILED: {:?}", e),
     }
 
-    let mut lunarcore = LunarCore::new(radio, identity);
+    let mut lunarcore = Igigi::new(radio, identity);
     {
         // Random starting point for Meshtastic packet ids (stock behaviour);
         // sequential-from-1 repeats after every reboot and neighbours drop
@@ -3342,10 +3422,10 @@ fn run_lunarcore() -> ! {
         }
     }
     lunarcore.repeater_enabled = load_repeater_setting();
-    log::info!("[INIT] LunarCore OK (repeater: {})", if lunarcore.repeater_enabled { "ON" } else { "OFF" });
+    log::info!("[INIT] Igigi OK (repeater: {})", if lunarcore.repeater_enabled { "ON" } else { "OFF" });
 
     log::info!("[INIT] Starting BLE stack");
-    match lunarcore.ble.init("LunarCore") {
+    match lunarcore.ble.init("Igigi") {
         Ok(()) => {
             log::info!("[INIT] BLE OK (NUS + Meshtastic services)");
             // Advertising starts from the main loop once the host has synced.
@@ -3361,6 +3441,7 @@ fn run_lunarcore() -> ! {
     let adc1 = AdcDriver::new(peripherals.adc1).unwrap();
     let adc_config = AdcChannelConfig {
         attenuation: DB_2_5,
+        calibration: Calibration::Curve,
         ..Default::default()
     };
     let mut battery_channel = AdcChannelDriver::new(&adc1, peripherals.pins.gpio1, &adc_config).unwrap();
@@ -3382,8 +3463,19 @@ fn run_lunarcore() -> ! {
     log::info!(" MeshCore node: {}", lunarcore.meshcore.prefs.name_str());
     log::info!("========================================");
 
-    if let Ok(adc_value) = adc1.read(&mut battery_channel) {
-        lunarcore.update_battery(adc_value as u32);
+    // Average of 16: the divider has a high source resistance.
+    let mut read_battery = || -> Option<u32> {
+        let (mut sum, mut n) = (0u32, 0u32);
+        for _ in 0..16 {
+            if let Ok(mv) = adc1.read(&mut battery_channel) {
+                sum += mv as u32;
+                n += 1;
+            }
+        }
+        if n > 0 { Some(sum / n) } else { None }
+    };
+    if let Some(mv) = read_battery() {
+        lunarcore.update_battery(mv);
     }
 
     let mut battery_check_interval = 0u32;
@@ -3476,14 +3568,15 @@ fn run_lunarcore() -> ! {
         }
 
         // Bluetooth identity follows the mode: an RNode in Reticulum mode
-        // (that is what Reticulum apps look for), LunarCore otherwise.
+        // (that is what Reticulum apps look for), Igigi otherwise.
         if lunarcore.ble_profile_stale && lunarcore.ble.is_synced() {
             lunarcore.ble_profile_stale = false;
             if lunarcore.mode == Mode::Reticulum {
                 let name = lunarcore.rnode_ble_name();
                 lunarcore.ble.set_profile(&name, true);
             } else {
-                lunarcore.ble.set_profile("LunarCore", false);
+                let name = lunarcore.ble_name("Igigi");
+                lunarcore.ble.set_profile(&name, false);
             }
         }
         while let Some(ev) = lunarcore.ble.poll_control_event() {
@@ -3515,7 +3608,7 @@ fn run_lunarcore() -> ! {
             } else {
                 log::info!(
                     "[BLE] Advertising as '{}'",
-                    if lunarcore.ble.is_rnode_profile() { "RNode (Reticulum)" } else { "LunarCore" }
+                    if lunarcore.ble.is_rnode_profile() { "RNode (Reticulum)" } else { "Igigi" }
                 );
             }
         }
@@ -3543,7 +3636,7 @@ fn run_lunarcore() -> ! {
                                 // sent after a random delay.
                                 let _ = lunarcore.maybe_relay_packet(&data, now);
                             }
-                            lunarcore.led.flash(2);
+                            lunarcore.led.blip();
                         }
                         Err(_) => {
                             lunarcore.stats.rx_errors += 1;
@@ -3573,8 +3666,8 @@ fn run_lunarcore() -> ! {
 
         if now.wrapping_sub(battery_check_interval) >= 10_000 {
             battery_check_interval = now;
-            if let Ok(adc_value) = adc1.read(&mut battery_channel) {
-                lunarcore.update_battery(adc_value as u32);
+            if let Some(mv) = read_battery() {
+                lunarcore.update_battery(mv);
             }
         }
 
@@ -3648,6 +3741,18 @@ fn run_lunarcore() -> ! {
             lunarcore.prev_ble_connections = ble_now;
         }
 
+        if let Some(wake_s) = lunarcore.power_off.take() {
+            log::info!("[PWR] switching off");
+            lunarcore.save_all(now);
+            let _ = status_display.display().power_on();
+            let _ = status_display.show_message("Switching off", "RST turns it on");
+            FreeRtos::delay_ms(2_500);
+            let _ = status_display.power_off();
+            let _ = led_pin.set_low();
+            let _ = lunarcore.radio.sleep();
+            deep_sleep(wake_s);
+        }
+
         // ---- On-device UI ----
         if let Some(ev) = button.poll(prg.is_low(), now) {
             if (now.wrapping_sub(splash_hold_until) as i32) < 0 {
@@ -3665,6 +3770,7 @@ fn run_lunarcore() -> ! {
                 ui::UiAction::PairBluetooth => {
                     lunarcore.bt_pair();
                 }
+                ui::UiAction::PowerOff => lunarcore.power_off = Some(0),
                 ui::UiAction::None => {}
             }
         }
@@ -3702,7 +3808,21 @@ fn run_lunarcore() -> ! {
             lunarcore.stats.uptime_seconds = now / 1000;
             let (freq_khz, sf, bw_hz, cr, tx_dbm) = lunarcore.radio_summary();
             let mv = lunarcore.battery.voltage_mv;
+            let rn = if lunarcore.mode == Mode::Reticulum {
+                let (air_s, air_l, load_s, load_l) = lunarcore.rnode.ext.air.figures(now);
+                Some(ui::RnView {
+                    online: lunarcore.rnode.is_online(),
+                    bitrate: lunarcore.rnode.bitrate_bps(),
+                    airtime: (air_s, air_l),
+                    load: (load_s, load_l),
+                    waterfall: &lunarcore.rn_wf,
+                    waterfall_at: lunarcore.rn_wf_at,
+                })
+            } else {
+                None
+            };
             let data = ui::UiData {
+                rn,
                 mode: lunarcore.mode,
                 link: lunarcore.link(),
                 node_name: match lunarcore.mode {
@@ -3718,9 +3838,8 @@ fn run_lunarcore() -> ! {
                 },
                 battery_pct: lunarcore.battery.percentage,
                 battery_mv: mv,
-                // No cell fitted (or charging): the divider reads far
-                // outside a Li-ion range.
-                usb_power: mv < 2500 || mv > 4250,
+                no_battery: !lunarcore.battery.has_cell(),
+                plugged: usb_host_present(),
                 freq_khz,
                 sf,
                 bw_hz,

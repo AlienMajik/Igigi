@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Orchestrate the RX-debug capture: watch LunarCore's logs on ttyACM0 while
-the real RNode on ttyACM1 transmits known payloads. Assumes LunarCore's radio
+"""Orchestrate the RX-debug capture: watch Igigi's logs on ttyACM0 while
+the real RNode on ttyACM1 transmits known payloads. Assumes Igigi's radio
 was previously left on the RNode test params and logs are unmuted."""
 import subprocess, sys, time, os
 
@@ -20,7 +20,7 @@ tx = subprocess.run(
 print("TX side: %s" % [l for l in tx.stdout.splitlines() if l.startswith("send")], flush=True)
 
 out, _ = mon.communicate(timeout=60)
-print("== LunarCore log lines during TX ==")
+print("== Igigi log lines during TX ==")
 interesting = [l for l in out.splitlines()
                if any(k in l for k in ("RADIO", "RNODE", "rnode", "CRC", "Protocol", "MT", "IRQ"))]
 print("\n".join(interesting) if interesting else "(no radio/protocol lines at all)")

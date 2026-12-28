@@ -120,7 +120,10 @@ pub struct RadioConfig {
 
     pub implicit_header: bool,
 
-    pub ldro: bool,
+    /// Low data rate optimisation. It must match the sender or nothing
+    /// decodes. `None`: on from 16 ms symbols, the RadioLib rule Meshtastic
+    /// and MeshCore use. `Some`: exactly as given (RNode has its own rule).
+    pub ldro: Option<bool>,
 }
 
 impl Default for RadioConfig {
@@ -135,7 +138,7 @@ impl Default for RadioConfig {
             preamble_length: 8,
             crc_enabled: true,
             implicit_header: false,
-            ldro: false,
+            ldro: None,
         }
     }
 }
@@ -445,7 +448,7 @@ where
             config.frequency, config.spreading_factor, config.bandwidth, config.coding_rate);
         log::info!("[SX1262] TX Power: {}, Sync: 0x{:02X}, Preamble: {}",
             config.tx_power, config.sync_word, config.preamble_length);
-        log::info!("[SX1262] CRC: {}, ImplicitHdr: {}, LDRO: {}",
+        log::info!("[SX1262] CRC: {}, ImplicitHdr: {}, LDRO: {:?}",
             config.crc_enabled, config.implicit_header, config.ldro);
         log::info!("[SX1262] ===================================");
 
@@ -502,7 +505,7 @@ where
         let symbol_time_us =
             (((1u64 << config.spreading_factor) * 1_000_000) / bw_hz as u64) as u32;
         let ldro_required = symbol_time_us > 16380;
-        let ldro = if config.ldro || ldro_required { 0x01 } else { 0x00 };
+        let ldro = config.ldro.unwrap_or(ldro_required) as u8;
         self.write_command(&[
             opcode::SET_MODULATION_PARAMS,
             config.spreading_factor,
@@ -570,6 +573,14 @@ where
     fn apply_rx_patch(&mut self) -> Result<(), RadioError> {
         let v = self.read_register(0x08B5)?;
         self.write_register(0x08B5, v | 0x01)
+    }
+
+    /// Lowest-power state; the configuration is lost.
+    pub fn sleep(&mut self) -> Result<(), RadioError> {
+        self.set_standby()?;
+        self.write_command(&[opcode::SET_SLEEP, 0x00])?;
+        self.state = RadioState::Sleep;
+        Ok(())
     }
 
     pub fn rx_patch_state(&mut self) -> Result<u8, RadioError> {
@@ -679,7 +690,15 @@ where
 
     fn wait_tx_done(&mut self) -> Result<(), RadioError> {
 
-        for _ in 0..10000 {
+        // One and a half times the longest packet (255 bytes) with these
+        // settings: about 13 s at SF12/125 kHz CR 4/8 before the margin.
+        let sf = self.config.spreading_factor as u64;
+        let sym_us = (1_000_000u64 << sf) / bandwidth_hz(self.config.bandwidth).unwrap_or(125_000) as u64;
+        let blocks = (255 * 8 + 44) / (4 * (sf - 2)) + 1;
+        let symbols = self.config.preamble_length as u64 + 13 + blocks * (self.config.coding_rate as u64 + 4);
+        let limit_ms = (symbols * sym_us * 3 / 2000).max(2_000) as u32;
+
+        for _ in 0..limit_ms {
 
             if self.dio1.is_high().unwrap_or(false) {
                 let irq = self.get_irq_status()?;

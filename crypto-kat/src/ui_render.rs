@@ -4,8 +4,18 @@
 //!     cd crypto-kat && UI_DUMP_DIR=/some/dir cargo test ui_render -- --nocapture
 
 use crate::display::{Display, ProtocolScreen, DISPLAY_HEIGHT, DISPLAY_WIDTH};
-use crate::ui::{ButtonEvent, Link, Mode, Ui, UiAction, UiData};
+use crate::ui::{wf_bar, ButtonEvent, Link, Mode, RnView, Ui, UiAction, UiData, WF_ROWS, WF_TX};
 use heapless::String;
+
+/// Quiet channel with one of our transmissions and one strong packet.
+static WATERFALL: [u8; WF_ROWS] = {
+    let mut w = [4u8; WF_ROWS];
+    w[10] = WF_TX;
+    w[11] = WF_TX;
+    w[12] = WF_TX;
+    w[30] = 10;
+    w
+};
 
 struct NullI2c;
 
@@ -54,11 +64,11 @@ fn lines(a: &str, b: &str, c: &str, d: &str) -> [String<21>; 4] {
 fn data(mode: Mode) -> UiData<'static> {
     let (freq_khz, sf, bw_hz, name, ml) = match mode {
         Mode::Meshtastic => (
-            906_875, 11, 250_000, "LunarCore 5651",
+            906_875, 11, 250_000, "Igigi 5651",
             lines("Preset LongFast US", "Decoded 12", "Sent 3", "Relay on  n=4"),
         ),
         Mode::MeshCore => (
-            910_525, 7, 62_500, "Lunar-67B8",
+            910_525, 7, 62_500, "Igigi-67B8",
             lines("Contacts 14/160", "Channels 2  Queue 0", "Waiting msgs 3", "Repeat off  Dups 21"),
         ),
         Mode::Reticulum => (
@@ -72,9 +82,18 @@ fn data(mode: Mode) -> UiData<'static> {
         node_name: name,
         node_id: 0xdb84_5651,
         ext_fb: None,
+        rn: (mode == Mode::Reticulum).then(|| RnView {
+            online: true,
+            bitrate: 335,
+            airtime: (0.004, 0.12),
+            load: (0.031, 0.25),
+            waterfall: &WATERFALL,
+            waterfall_at: 0,
+        }),
         battery_pct: 78,
         battery_mv: 3980,
-        usb_power: mode == Mode::Reticulum,
+        no_battery: false,
+        plugged: mode == Mode::Reticulum,
         freq_khz,
         sf,
         bw_hz,
@@ -94,7 +113,7 @@ fn data(mode: Mode) -> UiData<'static> {
         uptime_s: 93_784,
         heap_free_kb: 212,
         ble_clients: 1,
-        version: "LunarCore v1.3.0",
+        version: "Igigi v1.6.0",
     }
 }
 
@@ -130,7 +149,53 @@ fn ui_render_all_screens() {
 }
 
 #[test]
+fn ui_host_picture_leaves_the_rnode_status_visible() {
+    let render = |fb: Option<&'static [u8; 512]>, tag: &str| {
+        let mut d = Display::new(NullI2c);
+        let mut ui = Ui::new();
+        ui.wake(1000);
+        let mut v = data(Mode::Reticulum);
+        v.ext_fb = fb;
+        v.link = Link::Ble;
+        ui.render(&mut d, &v, 1000);
+        dump(&d, tag);
+        d
+    };
+    static PICTURE: [u8; 512] = [0xAA; 512];
+    let with = render(Some(&PICTURE), "reticulum-host-picture");
+    let without = render(None, "reticulum-no-picture");
+    for y in 0..64 {
+        for x in 0..64 {
+            assert_eq!(with.get_pixel(x, y), x % 2 == 0, "picture at {x},{y}");
+        }
+        // The status half is the same whether or not a picture is shown.
+        for x in 65..128 {
+            assert_eq!(with.get_pixel(x, y), without.get_pixel(x, y), "status at {x},{y}");
+        }
+    }
+    assert_eq!((wf_bar(-140), wf_bar(-60), wf_bar(-20)), (0, 12, 12));
+}
+
+#[test]
 fn ui_menu_selects_each_mode() {
+    // Every entry must be reachable, including those that scroll.
+    let mut ui = Ui::new();
+    ui.wake(1000);
+    ui.on_button(ButtonEvent::Long, Mode::Meshtastic, 1000);
+    for _ in 0..5 {
+        ui.on_button(ButtonEvent::Short, Mode::Meshtastic, 1100);
+    }
+    let mut d = Display::new(NullI2c);
+    ui.render(&mut d, &data(Mode::Meshtastic), 1100);
+    dump(&d, "menu-power-off");
+    ui.on_button(ButtonEvent::Short, Mode::Meshtastic, 1150);
+    ui.render(&mut d, &data(Mode::Meshtastic), 1150);
+    dump(&d, "menu-back");
+    for _ in 0..6 {
+        ui.on_button(ButtonEvent::Short, Mode::Meshtastic, 1200);
+    }
+    assert_eq!(ui.on_button(ButtonEvent::Long, Mode::Meshtastic, 1300), UiAction::PowerOff);
+
     // Long press opens the menu; short presses move; long press selects.
     for (steps, want) in [
         (0usize, Mode::Meshtastic),
@@ -176,4 +241,13 @@ fn ui_sleeps_and_wakes() {
     assert_eq!(ui.on_button(ButtonEvent::Short, Mode::MeshCore, 6 * 60 * 1000 + 10), UiAction::None);
     assert!(ui.is_awake());
     let _ = ProtocolScreen::MeshCore;
+}
+
+#[test]
+fn boot_animation_frames() {
+    let mut s = crate::display::StatusDisplay::new(NullI2c);
+    for f in 0..crate::display::BOOT_FRAMES {
+        s.draw_boot_frame(f);
+        dump(s.display(), &format!("boot-{f:02}"));
+    }
 }

@@ -1,5 +1,5 @@
 import sys, time, RNS
-# Optional config dir: ./rnsconfig (LunarCore board) by default, or
+# Optional config dir: ./rnsconfig (Igigi board) by default, or
 # ./rnsconfig-realrnode to announce from the real RNode instead.
 configdir = sys.argv[1] if len(sys.argv) > 1 else "./rnsconfig"
 r = RNS.Reticulum(configdir)

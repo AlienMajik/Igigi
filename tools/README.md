@@ -1,4 +1,4 @@
-# LunarCore debug tooling
+# Igigi debug tooling
 
 Host-side scripts for driving and inspecting the Heltec V4 over native USB
 (`/dev/ttyACM0`). Everything here talks to a **running** board — nothing needs the ESP
@@ -60,7 +60,7 @@ bytes), run `probe.py` after RNS exits and read the `TX:` counter from `AT+STATU
 - Give the board ~4 s after a reset before probing, or boot-log text gets interleaved into
   the replies.
 - **ModemManager** is active on this box and probes `ttyACM` devices with AT commands,
-  which LunarCore answers. Install the udev ignore rule from the README if it interferes.
+  which Igigi answers. Install the udev ignore rule from the README if it interferes.
 - Firmware logs are muted on USB while an app is sending protocol data, so you cannot watch
   logs and run RNS on the same port at the same time. The UART header (GPIO43/44) always
   has the full log.
@@ -74,7 +74,7 @@ bytes), run `probe.py` after RNS exits and read the `TX:` counter from `AT+STATU
   `--send "text"` posts to the Public channel.
 - `mclibtest.py` — the same through the official `meshcore` Python library.
 - `upstream_check.py` + `upstream.json` — reports when MeshCore, Meshtastic, RNode
-  firmware or Reticulum have a release newer than LunarCore was checked against.
+  firmware or Reticulum have a release newer than Igigi was checked against.
 - The old `mtenv/` and `rnsenv/` were built for Python 3.13 and stopped working when
   the system moved to 3.14; `testenv/` replaces them.
 
@@ -82,7 +82,7 @@ bytes), run `probe.py` after RNS exits and read the `TX:` counter from `AT+STATU
 
 - `at.py <port> AT+CMD ...` — send AT commands to a given port and print the replies
   (`probe.py` is fixed to `/dev/ttyACM0` and its own command list).
-- `onair/` — the two-board tests that proved LunarCore against stock firmware. They need
+- `onair/` — the two-board tests that proved Igigi against stock firmware. They need
   `testenv/` and a second board running the stock firmware named:
   - `mc_stock_setup.py <stock-port>` — put a freshly flashed stock MeshCore companion on
     the US preset (910.525 MHz, 62.5 kHz, SF7, CR5). Do this before anything transmits:

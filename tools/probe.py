@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Smoke-test LunarCore over native USB after the crypto change.
+"""Smoke-test Igigi over native USB after the crypto change.
 
 Exercises the protocol auto-detect + AT handler. The board must already be
 booted (give it ~8s after reset).

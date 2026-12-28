@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Receiver side of the two-node Reticulum test.
 
-Brings up an RNS instance (default: the LunarCore board via ./rnsconfig),
+Brings up an RNS instance (default: the Igigi board via ./rnsconfig),
 registers an announce handler, and prints every announce heard OVER THE AIR.
 Run tx_announce on the other instance; each line printed here is a packet
 that made it radio -> RNode protocol -> RNS.

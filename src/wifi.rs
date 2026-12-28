@@ -19,7 +19,7 @@ pub const TCP_TX_BUFFER_SIZE: usize = 512;
 pub const WIFI_CONNECT_TIMEOUT_SEC: u32 = 30;
 
 
-pub const DEFAULT_AP_SSID: &str = "LunarCore";
+pub const DEFAULT_AP_SSID: &str = "Igigi";
 
 
 pub const DEFAULT_AP_PASSWORD: &str = "lunarpunk";

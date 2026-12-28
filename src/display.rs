@@ -509,7 +509,7 @@ pub struct StatusDisplay<I2C> {
 /// is currently speaking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProtocolScreen {
-    LunarCore,
+    Igigi,
     MeshCore,
     Meshtastic,
     RNode,
@@ -519,7 +519,7 @@ pub enum ProtocolScreen {
 impl ProtocolScreen {
     pub fn title(&self) -> &'static str {
         match self {
-            ProtocolScreen::LunarCore => "LUNARCORE",
+            ProtocolScreen::Igigi => "IGIGI",
             ProtocolScreen::MeshCore => "MESHCORE",
             ProtocolScreen::Meshtastic => "MESHTASTIC",
             ProtocolScreen::RNode => "RNODE",
@@ -529,7 +529,7 @@ impl ProtocolScreen {
 
     pub fn tagline(&self) -> &'static str {
         match self {
-            ProtocolScreen::LunarCore => "Unified Mesh",
+            ProtocolScreen::Igigi => "Unified Mesh",
             ProtocolScreen::MeshCore => "Companion Radio",
             ProtocolScreen::Meshtastic => "LongFast US",
             ProtocolScreen::RNode => "Reticulum",
@@ -539,7 +539,7 @@ impl ProtocolScreen {
 
     pub fn icon(&self) -> &'static [u8; 72] {
         match self {
-            ProtocolScreen::LunarCore => &MOON_PHASES[3],
+            ProtocolScreen::Igigi => &MOON_PHASES[3],
             ProtocolScreen::MeshCore => &ICON_MESHCORE,
             ProtocolScreen::Meshtastic => &ICON_MESHTASTIC,
             ProtocolScreen::RNode => &ICON_RNODE,
@@ -612,7 +612,7 @@ where
         self.display.draw_rect(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, true);
 
 
-        self.display.draw_text_centered(8, "LunarCore");
+        self.display.draw_text_centered(8, "Igigi");
         self.display.draw_text_centered(18, "v1.0.0");
 
 
@@ -989,17 +989,117 @@ static ICON_TERMINAL: [u8; 72] = [
 ];
 
 
-static YOURS_FACE: [u8; 128] = [
-    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x80,0xE0,0xF0,0xF8,0xF8,0xF8,0xFC,0xFC,0xFC,0xFC,0xFC,0xFC,0xF8,0xF8,0xF0,0xF0,0xE0,0xE0,0xE0,0xC0,0x80,0x00,0x00,0x00,
-    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xC0,0xFF,0xFF,0xFF,0xFF,0xFF,0xEF,0xE7,0xE7,0xE7,0xC7,0xC7,0xC7,0xC7,0xC7,0xFF,0xFF,0xFF,0xFF,0x0F,0x07,0x03,0x00,0x00,0x00,
-    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x07,0x0F,0x0F,0x7F,0xFF,0xFD,0xF9,0xC1,0xC1,0xDE,0xFE,0xF0,0xFF,0xFF,0xFF,0xFF,0x7F,0x1F,0x07,0x00,0x00,0x00,0x00,0x00,0x00,
-    0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x03,0x07,0x0F,0x1F,0x1F,0x1D,0x1D,0x0F,0x0F,0x03,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-];
+
+/// Boot animation: frames that show the name, and frames in all.
+const NAME_FRAMES: usize = 10;
+pub const BOOT_FRAMES: usize = NAME_FRAMES + 52;
+const GROUND: i32 = 60;
 
 impl<I2C, E> Display<I2C>
 where
     I2C: embedded_hal::i2c::I2c<Error = E>,
 {
+    /// `set_pixel` for coordinates that may lie off the screen.
+    fn put(&mut self, x: i32, y: i32, on: bool) {
+        if x >= 0 && y >= 0 {
+            self.set_pixel(x as usize, y as usize, on);
+        }
+    }
+
+    fn dot(&mut self, x: i32, y: i32) {
+        self.put(x, y, true);
+    }
+
+    fn disc(&mut self, cx: i32, cy: i32, r: i32, on: bool) {
+        for y in -r..=r {
+            for x in -r..=r {
+                if x * x + y * y <= r * r + r / 2 {
+                    self.put(cx + x, cy + y, on);
+                }
+            }
+        }
+    }
+
+    fn draw_char_scaled(&mut self, x: i32, y: i32, c: char, scale: i32) {
+        let idx = (c as usize).wrapping_sub(32) * 5;
+        let Some(glyph) = FONT_5X7.get(idx..idx + 5) else { return };
+        for (col, bits) in glyph.iter().enumerate() {
+            for row in 0..7 {
+                if bits >> row & 1 != 0 {
+                    for i in 0..scale * scale {
+                        self.dot(x + col as i32 * scale + i % scale, y + row * scale + i / scale);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stone courses, 44 high and 60 wide, standing on `base`.
+    fn draw_pyramid(&mut self, cx: i32, base: i32) {
+        for h in 0..44 {
+            let half = (44 - h) * 30 / 44;
+            let y = base - h;
+            if y > GROUND {
+                continue;
+            }
+            self.dot(cx - half, y);
+            self.dot(cx + half, y);
+            let course = h / 7;
+            for x in -half..=half {
+                if h % 7 == 0 || (x + 64 + course % 2 * 6) % 12 == 0 {
+                    self.dot(cx + x, y);
+                }
+            }
+        }
+    }
+
+    /// A curly little maltipoo, standing on the ground line with its body
+    /// centred on `cx`. `step` moves the legs, `lift` (0-4) raises a hind
+    /// leg, `wag` swings the tail.
+    fn draw_dog(&mut self, cx: i32, face_left: bool, step: i32, lift: i32, wag: i32) {
+        let s = if face_left { -1 } else { 1 };
+        let y = GROUND - 13 - (step / 2 % 2);
+        let at = |dx: i32| cx + dx * s;
+        // Tail: a pom-pom held high.
+        let sway = [0, 1, 2, 1][(wag % 4) as usize];
+        self.disc(at(-11), y - 6, 1, true);
+        self.disc(at(-13 + sway), y - 10, 3, true);
+        // Legs, with fluffy feet.
+        for (i, dx) in [8, 4, -5, -9].into_iter().enumerate() {
+            if i == 3 && lift > 0 {
+                for k in 0..11 {
+                    self.disc(at(-8 - k), y + 3 - k * lift / 7, 1, true);
+                }
+                self.disc(at(-19), y + 2 - lift * 10 / 7, 2, true);
+                continue;
+            }
+            let swing = if step > 0 { [-1, 0, 1, 0][((step + i as i32 * 2) % 4) as usize] } else { 0 };
+            for h in 4..13 {
+                let w = if h >= 11 { 2 } else { 1 };
+                for x in -1..=w {
+                    self.dot(at(dx + x + if h > 7 { swing } else { 0 }), y + h);
+                }
+            }
+        }
+        // Body: overlapping curls.
+        for (dx, dy, r) in [(-7, 0, 5), (-2, -1, 5), (3, 0, 5), (7, -1, 5), (-4, 3, 4), (4, 3, 4)] {
+            self.disc(at(dx), y + dy, r, true);
+        }
+        // Head, topknot and muzzle, set off from the body by a dark rim.
+        self.disc(at(12), y - 10, 8, false);
+        for (dx, dy, r) in [(12, -10, 6), (9, -15, 3), (13, -16, 3), (16, -14, 2), (18, -8, 3)] {
+            self.disc(at(dx), y + dy, r, true);
+        }
+        // Floppy ear.
+        self.disc(at(8), y - 8, 4, false);
+        self.disc(at(7), y - 8, 3, true);
+        self.disc(at(7), y - 5, 2, true);
+        // Eye and nose.
+        for (dx, dy) in [(14, -11), (15, -11), (14, -12), (15, -12), (19, -9), (20, -9), (20, -8), (17, -6), (18, -6)] {
+            self.put(at(dx), y + dy, false);
+        }
+    }
+
 
     pub fn draw_bitmap_24x24(&mut self, x: usize, y: usize, bitmap: &[u8; 72]) {
         for col in 0..24 {
@@ -1039,56 +1139,82 @@ where
 {
 
 
+    /// Power-on sequence, about four seconds.
     pub fn boot_animation(&mut self, delay_fn: &mut dyn FnMut(u32)) -> Result<(), DisplayError> {
-
-        for cycle in 0..1 {
-            for phase in 0..8 {
-                self.display.clear();
-
-
-                let moon_x = (DISPLAY_WIDTH - 24) / 2;
-                let moon_y = 8;
-                self.display.draw_bitmap_24x24(moon_x, moon_y, &MOON_PHASES[phase]);
-
-
-                self.display.draw_text_centered(40, "LUNARCORE");
-
-
-                let dots_x = (DISPLAY_WIDTH - 8 * 4) / 2;
-                for i in 0..8 {
-                    let on = i <= phase;
-                    self.display.fill_rect(dots_x + i * 4, 54, 2, 2, on);
-                }
-
-                self.display.flush()?;
-
-
-                let delay = if cycle == 1 { 120 } else { 40 };
-                delay_fn(delay);
-            }
+        for f in 0..BOOT_FRAMES {
+            self.draw_boot_frame(f);
+            self.display.flush()?;
+            delay_fn(if f == NAME_FRAMES - 1 { 500 } else { 20 });
         }
-
-
-        self.show_branding()?;
-        delay_fn(400);
-
+        delay_fn(500);
         Ok(())
     }
 
+    /// One frame: the name, then a maltipoo trots up to a pyramid, turns
+    /// round, and lifts a leg.
+    pub fn draw_boot_frame(&mut self, f: usize) {
+        let d = &mut self.display;
+        d.clear();
+        if f < NAME_FRAMES {
+            // The letters drop in one after another.
+            for (i, c) in "IGIGI".chars().enumerate() {
+                let drop = (f as i32 + 2 - i as i32).clamp(0, 4);
+                if drop > 0 {
+                    d.draw_char_scaled(6 + i as i32 * 24, 16 - (4 - drop) * 10, c, 4);
+                }
+            }
+            if f + 2 >= NAME_FRAMES {
+                d.draw_text_centered(52, "3 meshes, 1 board");
+            }
+            return;
+        }
+        let f = (f - NAME_FRAMES) as i32;
+        // The name shrinks into the corner while the pyramid rises.
+        d.draw_text(2, 2, "IGIGI");
+        let rise = (6 - f).max(0) * 8;
+        d.draw_pyramid(98, GROUND + rise);
+        d.draw_hline(0, GROUND as usize, DISPLAY_WIDTH, true);
+        for (x, y) in [(44usize, 6usize), (58, 14), (118, 7), (24, 17)] {
+            d.set_pixel(x, y, (f + x as i32) % 7 != 0);
+        }
 
-    pub fn show_branding(&mut self) -> Result<(), DisplayError> {
-        self.display.clear();
-
-
-        let logo_x = (DISPLAY_WIDTH - 32) / 2;
-        let logo_y = 4;
-        self.display.draw_bitmap_32x32(logo_x, logo_y, &YOURS_FACE);
-
-
-        self.display.draw_text_centered(42, "[ YOURS ]");
-        self.display.draw_text_centered(52, "x [ LUNARCORE ]");
-
-        self.display.flush()
+        const ARRIVED: i32 = 20;
+        const RELIEF: i32 = 24;
+        const DONE: i32 = 44;
+        if f < ARRIVED {
+            let x = -20 + f * 3;
+            d.draw_dog(x, false, f, 0, f);
+        } else if f < RELIEF {
+            // Turned round, leg going up.
+            d.draw_dog(38, true, 0, f - ARRIVED + 1, 0);
+        } else if f < DONE {
+            d.draw_dog(38, true, 0, 4, 0);
+            let t = f - RELIEF;
+            // Stream: drops along an arc from the dog to the stones.
+            for i in 0..=(t * 4).min(20) {
+                if (i + 18 - t % 3) % 3 != 0 {
+                    let y = 53 - i / 4 + i * i / 50;
+                    d.dot(52 + i, y);
+                    d.dot(52 + i, y + 1);
+                }
+            }
+            let puddle = ((t - 4).max(0) / 2).min(8);
+            for y in 0..2 {
+                for x in -puddle..=puddle {
+                    if puddle > 0 {
+                        d.dot(66 + x, GROUND + 1 + y);
+                    }
+                }
+            }
+        } else {
+            // All done: tail wagging.
+            d.draw_dog(38, true, 0, (DONE + 2 - f).max(0), f);
+            for y in 0..2 {
+                for x in -8..=8 {
+                    d.dot(66 + x, GROUND + 1 + y);
+                }
+            }
+        }
     }
 
 

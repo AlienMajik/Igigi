@@ -906,7 +906,7 @@ impl MeshtasticHandler {
             long_name: {
                 use core::fmt::Write;
                 let mut n = heapless::String::new();
-                let _ = write!(n, "LunarCore {:04x}", node_id & 0xFFFF);
+                let _ = write!(n, "Igigi {:04x}", node_id & 0xFFFF);
                 n
             },
             short_name: {
@@ -956,7 +956,7 @@ impl MeshtasticHandler {
     /// Start the packet-id sequence at a random point, like stock firmware.
     /// Sequential-from-1 ids repeat on every boot, and neighbours that saw an
     /// id before (even in a packet they failed to decode) silently drop the
-    /// "duplicate" -- LunarCore's first transmissions after each reboot were
+    /// "duplicate" -- Igigi's first transmissions after each reboot were
     /// discarded by real nodes exactly this way.
     pub fn seed_packet_id(&mut self, seed: u32) {
         self.last_packet_id = if seed == 0 { 1 } else { seed };
@@ -1213,7 +1213,11 @@ impl MeshtasticHandler {
     pub fn load_owner(&mut self, blob: &[u8]) {
         let mut parts = blob.splitn(2, |&c| c == 0);
         if let (Some(l), Some(s)) = (parts.next(), parts.next()) {
-            self.set_owner_names(l, s);
+            // Default name from before the firmware was renamed.
+            match l.strip_prefix(b"LunarCore ") {
+                Some(rest) => self.set_owner_names(&[b"Igigi ", rest].concat(), s),
+                None => self.set_owner_names(l, s),
+            }
         }
     }
 
@@ -1817,7 +1821,7 @@ impl MeshtasticHandler {
     /// DeviceMetadata message body (also used for admin get_device_metadata).
     fn encode_metadata_body(&self) -> Vec<u8, 64> {
         let mut meta = pb::W::new();
-        meta.bytes(1, b"2.6.4.lunar")
+        meta.bytes(1, b"2.6.4.igigi")
             .varint(2, 23)
             .boolean(5, true)
             .varint_nz(7, self.settings.role as u64)
