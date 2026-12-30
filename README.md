@@ -413,3 +413,4 @@ The notices are in `THIRD-PARTY-NOTICES.md`.
 Igigi is developed with the help of an AI assistant (Claude) and tested on real hardware by its owner.
 
 Not affiliated with or endorsed by Meshtastic, MeshCore or Reticulum.
+Not connected with IGIGI, the clothing brand.
