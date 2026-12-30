@@ -13,6 +13,9 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use critical_section::Mutex;
 use heapless::{Deque, Vec};
+use std::sync::Arc;
+
+use crate::phoneq::PhoneQueue;
 
 pub const MAX_CONNECTIONS: usize = 3;
 pub const MAX_MTU: usize = 512;
@@ -225,7 +228,9 @@ struct BleState {
     connections: [Option<BleConnection>; MAX_CONNECTIONS],
     device_name: [u8; 32],
     device_name_len: usize,
-    from_radio_queue: Deque<Vec<u8, MAX_MTU>, 40>,
+    /// FromRadio frames waiting for each connected app, same slots as
+    /// `connections`. Every app gets its own copy of what it should see.
+    phones: [PhoneQueue; MAX_CONNECTIONS],
 }
 
 impl BleState {
@@ -238,7 +243,7 @@ impl BleState {
             connections: [None, None, None],
             device_name,
             device_name_len: len,
-            from_radio_queue: Deque::new(),
+            phones: core::array::from_fn(|_| PhoneQueue::new()),
         }
     }
 
@@ -250,8 +255,9 @@ impl BleState {
     }
 
     fn add_connection(&mut self, handle: u16) {
-        for slot in &mut self.connections {
+        for (i, slot) in self.connections.iter_mut().enumerate() {
             if slot.is_none() {
+                self.phones[i].clear();
                 *slot = Some(BleConnection::new(handle));
                 CONNECTION_COUNT.fetch_add(1, Ordering::SeqCst);
                 return;
@@ -267,6 +273,11 @@ impl BleState {
                 return;
             }
         }
+    }
+
+    fn phone(&mut self, handle: u16) -> Option<&mut PhoneQueue> {
+        let i = self.connections.iter().position(|c| c.as_ref().is_some_and(|c| c.handle == handle))?;
+        self.phones.get_mut(i)
     }
 
     fn has_meshtastic_client(&self) -> bool {
@@ -764,71 +775,94 @@ impl BleManager {
 
     /// Queue a Meshtastic fromRadio payload for BLE clients (delivered via read
     /// of the fromRadio characteristic after a fromNum notification).
-    pub fn queue_from_radio(&self, data: &[u8]) -> Result<(), BleError> {
+    fn with_phone<R>(&self, conn_handle: u16, f: impl FnOnce(&mut PhoneQueue) -> R) -> Option<R> {
         if !self.initialized {
-            return Err(BleError::NotInitialized);
-        }
-        if data.len() > MAX_MTU {
-            return Err(BleError::MtuExceeded);
+            return None;
         }
         critical_section::with(|cs| {
-            let mut state = BLE_STATE.borrow(cs).borrow_mut();
-            let state = state.as_mut().ok_or(BleError::NotInitialized)?;
-            let mut vec: Vec<u8, MAX_MTU> = Vec::new();
-            vec.extend_from_slice(data).map_err(|_| BleError::MtuExceeded)?;
-            state
-                .from_radio_queue
-                .push_back(vec)
-                .map_err(|_| BleError::QueueFull)?;
-            Ok(())
+            let mut st = BLE_STATE.borrow(cs).borrow_mut();
+            st.as_mut().and_then(|s| s.phone(conn_handle)).map(f)
         })
     }
 
-    /// FromRadio frames waiting for the phone to read them.
-    pub fn from_radio_queue_len(&self) -> usize {
-        if !self.initialized {
-            return 0;
-        }
-        critical_section::with(|cs| {
-            BLE_STATE.borrow(cs).borrow().as_ref().map_or(0, |s| s.from_radio_queue.len())
-        })
-    }
-
-    pub fn clear_from_radio_queue(&self) {
-        if !self.initialized {
-            return;
-        }
-        critical_section::with(|cs| {
-            if let Some(state) = BLE_STATE.borrow(cs).borrow_mut().as_mut() {
-                state.from_radio_queue.clear();
-            }
-        });
-    }
-
-    /// Notify Meshtastic clients that new fromRadio data is available.
-    pub fn notify_from_num(&self, counter: u32) -> Result<usize, BleError> {
-        if !self.initialized {
-            return Err(BleError::NotInitialized);
-        }
-        let mut targets: Vec<u16, MAX_CONNECTIONS> = Vec::new();
-        critical_section::with(|cs| {
-            if let Some(state) = BLE_STATE.borrow(cs).borrow().as_ref() {
-                for conn in state.connections.iter().flatten() {
-                    if conn.mesh_from_num_notify && conn.allows(ServiceType::Meshtastic) {
-                        let _ = targets.push(conn.handle);
+    /// Connections with a Meshtastic app on them.
+    pub fn meshtastic_clients(&self) -> Vec<u16, MAX_CONNECTIONS> {
+        let mut out = Vec::new();
+        if self.initialized {
+            critical_section::with(|cs| {
+                if let Some(s) = BLE_STATE.borrow(cs).borrow().as_ref() {
+                    for c in s.connections.iter().flatten() {
+                        if c.service == ServiceType::Meshtastic && c.allows(ServiceType::Meshtastic) {
+                            let _ = out.push(c.handle);
+                        }
                     }
                 }
-            }
-        });
-        let handle = mesh_from_num_handle();
-        let bytes = counter.to_le_bytes();
-        let mut sent = 0;
-        for conn_handle in targets {
-            if notify(conn_handle, handle, &bytes).is_ok() {
-                sent += 1;
+            });
+        }
+        out
+    }
+
+    /// A reply (setup, queue status, ...) for the app that asked, only.
+    pub fn send_reply(&self, conn_handle: u16, data: &[u8], counter: u32) {
+        let frame: Arc<[u8]> = Arc::from(data);
+        // Allocation and freeing stay outside the critical section.
+        let evicted = self.with_phone(conn_handle, |q| q.push_reply(frame));
+        drop(evicted);
+        self.wake_phone(conn_handle, counter);
+    }
+
+    /// Something from the mesh, for every attached app.
+    pub fn send_packet_to_all(&self, data: &[u8], counter: u32) {
+        let frame: Arc<[u8]> = Arc::from(data);
+        for conn in self.meshtastic_clients() {
+            let copy = frame.clone();
+            let evicted = self.with_phone(conn, |q| q.push_packet(copy));
+            drop(evicted);
+            self.wake_phone(conn, counter);
+        }
+    }
+
+    /// The app (re)starts its setup: replies left from an earlier one go,
+    /// and mesh packets wait until the setup is complete.
+    pub fn begin_setup(&self, conn_handle: u16) {
+        while let Some(Some(old)) = self.with_phone(conn_handle, |q| q.begin_setup()) {
+            drop(old);
+        }
+    }
+
+    pub fn end_setup(&self, conn_handle: u16, counter: u32) {
+        let _ = self.with_phone(conn_handle, |q| q.end_setup());
+        self.wake_phone(conn_handle, counter);
+    }
+
+    /// Room for more setup frames for this app?
+    pub fn phone_has_room(&self, conn_handle: u16) -> bool {
+        self.with_phone(conn_handle, |q| q.has_room()).unwrap_or(false)
+    }
+
+    /// Apps read only after a wake-up. One that could not be sent, or that
+    /// the app missed, would leave its frames lying here: wake it again.
+    pub fn nudge_phones(&self, now_ms: u32, counter: u32) {
+        for conn in self.meshtastic_clients() {
+            if self.with_phone(conn, |q| q.needs_nudge(now_ms)).unwrap_or(false) {
+                self.wake_phone(conn, counter);
             }
         }
-        Ok(sent)
+    }
+
+    fn wake_phone(&self, conn_handle: u16, counter: u32) {
+        let subscribed = self.initialized
+            && critical_section::with(|cs| {
+                BLE_STATE
+                    .borrow(cs)
+                    .borrow_mut()
+                    .as_mut()
+                    .and_then(|s| s.find_connection(conn_handle))
+                    .is_some_and(|c| c.mesh_from_num_notify && c.allows(ServiceType::Meshtastic))
+            });
+        if subscribed && notify(conn_handle, mesh_from_num_handle(), &counter.to_le_bytes()).is_err() {
+            let _ = self.with_phone(conn_handle, |q| q.wake_failed());
+        }
     }
 
     pub fn poll_event(&self) -> Option<BleEvent> {
@@ -1594,12 +1628,17 @@ mod nimble_glue {
             if !admit(conn_handle, ServiceType::Meshtastic) {
                 return REFUSED;
             }
-            let data = critical_section::with(|cs| {
-                BLE_STATE
-                    .borrow(cs)
-                    .borrow_mut()
-                    .as_mut()
-                    .and_then(|s| s.from_radio_queue.pop_front())
+            // A frame longer than the MTU is fetched in pieces, and the
+            // stack asks for the whole value again for each piece. Only the
+            // first request may move on to the next frame.
+            let first = ctxt.offset == 0;
+            let (data, _old) = critical_section::with(|cs| {
+                let mut st = BLE_STATE.borrow(cs).borrow_mut();
+                match st.as_mut().and_then(|s| s.phone(conn_handle)) {
+                    Some(q) if first => q.next(),
+                    Some(q) => (q.current(), None),
+                    None => (None, None),
+                }
             });
             if let Some(data) = data {
                 let rc = os_mbuf_append(ctxt.om, data.as_ptr() as *const core::ffi::c_void, data.len() as u16);

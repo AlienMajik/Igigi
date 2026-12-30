@@ -113,7 +113,7 @@ fn data(mode: Mode) -> UiData<'static> {
         uptime_s: 93_784,
         heap_free_kb: 212,
         ble_clients: 1,
-        version: "Igigi v1.7.2",
+        version: "Igigi v1.7.3",
     }
 }
 

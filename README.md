@@ -385,7 +385,7 @@ Use `--after watchdog-reset`: a plain reset over native USB tends to land back i
 - `STATUS.md` holds the engineering notes; `tools/README.md` describes the scripts
 
 **Releasing:** set the version in `Cargo.toml` and `FIRMWARE_VERSION` in `src/main.rs`, rewrite
-`docs/release-notes.md`, commit, then push a matching tag such as `v1.7.2`. GitHub tests,
+`docs/release-notes.md`, commit, then push a matching tag such as `v1.7.3`. GitHub tests,
 builds and publishes it.
 
 ## Credits and license

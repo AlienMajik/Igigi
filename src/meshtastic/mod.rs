@@ -434,10 +434,11 @@ pub struct MeshtasticHandler {
     pub public_key: Option<[u8; 32]>,
     /// This node's own device metrics (filled in by the main loop).
     pub metrics: OwnMetrics,
-    /// Next stored node to hand to the app during its config download.
-    dump_cursor: Option<usize>,
-    /// config_complete_id to send once the node dump has finished.
-    pending_complete: Option<u32>,
+    /// Which app the frame being handled came from (`APP_USB` or a
+    /// Bluetooth connection), set by the main loop.
+    pub client: u16,
+    /// Config downloads in progress, at most one per app.
+    dumps: Vec<Dump, MAX_DUMPS>,
     /// Settings changed the radio tuning; main re-tunes and clears this.
     pub radio_dirty: bool,
     /// The app asked for a reboot in this many seconds.
@@ -563,6 +564,20 @@ fn from_radio(field: u32, body: &[u8]) -> Option<Vec<u8, MAX_MESSAGE_SIZE>> {
     let mut w = pb::W::new();
     w.bytes(field, body);
     Vec::from_slice(&w.0).ok()
+}
+
+/// The app on USB, as opposed to a Bluetooth connection handle.
+pub const APP_USB: u16 = 0xFFFF;
+/// USB and three Bluetooth connections.
+const MAX_DUMPS: usize = 4;
+
+/// The paced part of one app's config download.
+struct Dump {
+    client: u16,
+    /// Next stored node to hand over.
+    cursor: Option<usize>,
+    /// config_complete_id that closes the download.
+    complete: u32,
 }
 
 impl MeshtasticHandler {
@@ -954,31 +969,42 @@ impl MeshtasticHandler {
         encode_fromradio_packet(&nak)
     }
 
-    /// True while the config download still has nodes (or its closing
+    /// True while a config download still has nodes (or its closing
     /// config_complete) to hand over.
     pub fn dump_pending(&self) -> bool {
-        self.dump_cursor.is_some() || self.pending_complete.is_some()
+        !self.dumps.is_empty()
     }
 
-    /// Next lazily generated frame of the config download: one stored node
-    /// per call, then config_complete. The main loop paces these so a slow
-    /// link (BLE) is never flooded.
+    /// Apps with a config download in progress.
+    pub fn dump_clients(&self) -> Vec<u16, MAX_DUMPS> {
+        self.dumps.iter().map(|d| d.client).collect()
+    }
+
+    /// The app is gone, or starts over.
+    pub fn end_dump(&mut self, client: u16) {
+        self.dumps.retain(|d| d.client != client);
+    }
+
+    /// Next lazily generated frame of an app's config download: one stored
+    /// node per call, then config_complete. The main loop paces these so a
+    /// slow link (BLE) is never flooded.
     #[inline(never)]
-    pub fn poll_dump(&mut self) -> Option<Vec<u8, MAX_MESSAGE_SIZE>> {
-        while let Some(i) = self.dump_cursor {
+    pub fn poll_dump(&mut self, client: u16) -> Option<Vec<u8, MAX_MESSAGE_SIZE>> {
+        let d = self.dumps.iter().position(|d| d.client == client)?;
+        while let Some(i) = self.dumps[d].cursor {
             match self.db.nodes.get(i) {
                 Some(n) => {
-                    self.dump_cursor = Some(i + 1);
+                    self.dumps[d].cursor = Some(i + 1);
                     if n.num == self.node_id {
                         continue;
                     }
                     let info = nodedb::NodeDb::encode_node_info(n, self.node_last_heard(n));
                     return from_radio(4, &info.0);
                 }
-                None => self.dump_cursor = None,
+                None => self.dumps[d].cursor = None,
             }
         }
-        let id = self.pending_complete.take()?;
+        let id = self.dumps.remove(d).complete;
         self.encode_config_complete(id)
     }
 
@@ -1013,8 +1039,8 @@ impl MeshtasticHandler {
             private_key: None,
             public_key: None,
             metrics: OwnMetrics::default(),
-            dump_cursor: None,
-            pending_complete: None,
+            client: APP_USB,
+            dumps: Vec::new(),
             radio_dirty: false,
             reboot_in_secs: None,
             shutdown_in_secs: None,
@@ -2366,8 +2392,7 @@ impl MeshtasticHandler {
         const NONCE_ONLY_DB: u32 = 69421;
 
         self.pending_responses.clear();
-        self.dump_cursor = None;
-        self.pending_complete = None;
+        self.end_dump(self.client);
         self.config_request_id = config_id;
         self.config_channel_index = 0;
 
@@ -2413,11 +2438,15 @@ impl MeshtasticHandler {
             }
         }
 
-        if config_id != NONCE_ONLY_CONFIG {
-            // Every node heard so far follows, one frame at a time.
-            self.dump_cursor = Some(0);
+        // Every node heard so far follows, one frame at a time.
+        if self.dumps.is_full() {
+            self.dumps.remove(0);
         }
-        self.pending_complete = Some(config_id);
+        let _ = self.dumps.push(Dump {
+            client: self.client,
+            cursor: (config_id != NONCE_ONLY_CONFIG).then_some(0),
+            complete: config_id,
+        });
         self.config_requests = self.config_requests.wrapping_add(1);
 
         self.pending_responses.pop_front().map(ToRadioResponse::FromRadio)
@@ -3109,10 +3138,29 @@ mod node_list_tests {
         while let Some(ToRadioResponse::FromRadio(f)) = h.poll_pending_response() {
             out.push(f.to_vec());
         }
-        while let Some(f) = h.poll_dump() {
+        while let Some(f) = h.poll_dump(h.client) {
             out.push(f.to_vec());
         }
         out
+    }
+
+    #[test]
+    fn two_apps_can_download_the_setup_at_the_same_time() {
+        let mut h = MeshtasticHandler::new(0x1111_1111);
+        let ask = |h: &mut MeshtasticHandler, client: u16, id: u8| {
+            let mut frame = MeshtasticFrame::new();
+            frame.payload.extend_from_slice(&[0x18, id]).unwrap();
+            h.client = client;
+            let _ = h.process_toradio(&frame);
+            while h.poll_pending_response().is_some() {}
+        };
+        ask(&mut h, 1, 41);
+        ask(&mut h, 2, 42);
+        let last = |h: &mut MeshtasticHandler, c| core::iter::from_fn(|| h.poll_dump(c)).last().unwrap();
+        assert_eq!(pb::find_num(&last(&mut h, 1), 7), Some(41));
+        assert_eq!(h.dump_clients().as_slice(), &[2]);
+        assert_eq!(pb::find_num(&last(&mut h, 2), 7), Some(42));
+        assert!(!h.dump_pending());
     }
 
     /// ToRadio { packet { to, decoded { portnum, payload, want_response }, id } }

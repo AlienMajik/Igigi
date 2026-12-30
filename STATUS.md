@@ -1,6 +1,30 @@
 # Igigi (formerly LunarCore) — Working State & TODO
 
-Snapshot: 2026-12-30. Firmware **v1.7.2**, runs on Heltec WiFi LoRa 32 **V4**.
+Snapshot: 2026-12-30. Firmware **v1.7.3**, runs on Heltec WiFi LoRa 32 **V4**.
+
+## v1.7.3 — Meshtastic over Bluetooth: lost confirmations (2026-12-30)
+
+Reported: an Android tablet on one board receives, sent one message, then nothing more goes out.
+Reproduced from the PC while a second device was connected to the same board: setup often never
+completed, the first message was confirmed, the second was not. The Android app sends only after a
+complete setup, and waits for the board's confirmation before the next message.
+
+- **One outgoing queue for all Bluetooth apps.** Whoever read first took the frame, so two apps on
+  one board each got about half. Now each connection has its own (`src/phoneq.rs`); replies go only to
+  the app that asked, mesh packets to all, and two setups can run at the same time.
+- **Overflow without a word.** The queue held 40 frames and a full setup is about that long, so with
+  unread leftovers parts of it were dropped. A new setup now clears old replies, and mesh packets
+  wait until it is complete, as in stock firmware.
+- **Long frames.** Over 254 bytes (long texts) an app reads in pieces, and each piece took the next
+  frame from the queue. Found by reading the code.
+- **Missed wake-ups** (`fromNum`) are repeated up to five times.
+
+The user's tablet sends normally with v1.7.3. Only the tablet was connected to that board, so its failure
+was not the two-app case itself; which of the other fixes cured it was not measured.
+
+`tools/onair/ble_app.py` tests it. Known flaw in `examples/ble_probe.rs`: the attacking board
+sometimes freezes in the no-PIN step of `ble_pairing.py` (shows as FAIL with an empty log, or a write
+timeout) and can leave a key in its own NVS. The Igigi side refused everything (0x105).
 
 ## v1.7.2 — ESP-IDF 5.2.8 (2026-12-30)
 

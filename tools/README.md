@@ -102,5 +102,7 @@ bytes), run `probe.py` after RNS exits and read the `TX:` counter from `AT+STATU
     first (`espflash read-flash 0x9000 0x6000`) and write them back afterwards.
   - `ble_pc.py pair|reconnect|forget <igigi-port> <mode>` — this computer's adapter as the phone.
     Then `rns_pair.sh "ble://RNode XXXX" <port>` runs Reticulum over Bluetooth.
+  - `ble_app.py <sender-usb-port> <igigi-bluetooth-address>` — the Meshtastic app over Bluetooth: setup after a
+    pause, long messages, several messages in a row. Pair first with `ble_pc.py pair`.
   Make sure no earlier test process still holds either port (`pgrep -af rns_`): two
   readers on one port look exactly like radio failures.

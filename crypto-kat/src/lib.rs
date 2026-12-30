@@ -17,6 +17,9 @@ pub mod crypto;
 #[path = "../../src/rnode.rs"]
 pub mod rnode;
 
+#[path = "../../src/phoneq.rs"]
+pub mod phoneq;
+
 #[path = "../../src/bonds.rs"]
 pub mod bonds;
 

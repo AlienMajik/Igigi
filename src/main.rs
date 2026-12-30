@@ -7,6 +7,7 @@ mod meshtastic;
 mod rnode;
 mod ble;
 mod bonds;
+mod phoneq;
 mod display;
 mod transport;
 mod session;
@@ -66,7 +67,7 @@ pub enum DecryptResult {
     },
 }
 
-const FIRMWARE_VERSION: &str = "Igigi v1.7.2";
+const FIRMWARE_VERSION: &str = "Igigi v1.7.3";
 const BAUD_RATE: u32 = 115200;
 const RX_BUFFER_SIZE: usize = 512;
 const DEFAULT_FREQUENCY: u32 = 915_000_000;
@@ -668,7 +669,6 @@ struct Igigi<SPI, NSS, RESET, BUSY, DIO1, CTX = sx1262::NoFemCtx> {
     last_battery_check: u32,
     at_buffer: Vec<u8, 128>,
     last_serial_rx: u32,
-    prev_ble_connections: u16,
     repeater_enabled: bool,
     dedup: DeduplicatorRing,
     relay_count: u32,
@@ -850,7 +850,6 @@ where
             last_battery_check: 0,
             at_buffer: Vec::new(),
             last_serial_rx: 0,
-            prev_ble_connections: 0,
             repeater_enabled: true,
             dedup: DeduplicatorRing::new(),
             relay_count: 0,
@@ -2084,10 +2083,10 @@ where
                 let _ = uart.write(&serial_frame);
             }
         }
-        if self.ble.has_meshtastic_client() {
-            let _ = self.ble.queue_from_radio(response);
+        // Only the app that asked gets the answer.
+        if self.mesh_from_ble {
             self.meshtastic.rx_count = self.meshtastic.rx_count.wrapping_add(1);
-            let _ = self.ble.notify_from_num(self.meshtastic.rx_count);
+            self.ble.send_reply(self.meshtastic.client, response, self.meshtastic.rx_count);
         }
     }
 
@@ -2239,13 +2238,18 @@ where
     /// Handle a raw Meshtastic ToRadio payload written to the BLE toRadio
     /// characteristic (BLE Meshtastic traffic is unframed protobuf, unlike the
     /// 0x94C3 serial framing).
-    fn handle_meshtastic_ble(&mut self, data: &[u8], uart: &SerialIo) {
+    fn handle_meshtastic_ble(&mut self, conn: u16, data: &[u8], uart: &SerialIo) {
         let mut frame = MeshtasticFrame::new();
         if frame.payload.extend_from_slice(data).is_err() {
             return;
         }
+        if data.first() == Some(&0x18) {
+            self.ble.begin_setup(conn); // want_config_id
+        }
         self.mesh_from_ble = true;
+        self.meshtastic.client = conn;
         self.handle_meshtastic_frame(&frame, uart);
+        self.meshtastic.client = meshtastic::APP_USB;
         self.mesh_from_ble = false;
     }
 
@@ -2839,9 +2843,8 @@ where
             }
         }
         if self.ble.has_meshtastic_client() {
-            let _ = self.ble.queue_from_radio(from_radio);
             self.meshtastic.rx_count = self.meshtastic.rx_count.wrapping_add(1);
-            let _ = self.ble.notify_from_num(self.meshtastic.rx_count);
+            self.ble.send_packet_to_all(from_radio, self.meshtastic.rx_count);
         }
     }
 
@@ -3013,11 +3016,6 @@ where
         }
     }
 
-    /// Room for more FromRadio frames on the link to the app?
-    fn mt_link_has_room(&self) -> bool {
-        !self.ble.has_meshtastic_client() || self.ble.from_radio_queue_len() < 24
-    }
-
     fn mt_app_attached(&self) -> bool {
         self.serial_protocol == Protocol::Meshtastic || self.ble.has_meshtastic_client()
     }
@@ -3154,16 +3152,32 @@ where
         }
         // The node list part of the config download, a few frames at a
         // time so a Bluetooth link is never overrun.
-        if self.meshtastic.dump_pending() && !self.meshtastic.has_pending_responses() {
-            let mut n = 0;
-            while n < 8 && self.mt_link_has_room() {
-                match self.meshtastic.poll_dump() {
-                    Some(fr) => self.deliver_fromradio(&fr, uart),
-                    None => break,
+        for client in self.meshtastic.dump_clients() {
+            if client != meshtastic::APP_USB && !self.ble.is_connected(client) {
+                self.meshtastic.end_dump(client);
+                continue;
+            }
+            for _ in 0..8 {
+                if client == meshtastic::APP_USB {
+                    let Some(fr) = self.meshtastic.poll_dump(client) else { break };
+                    if let Some(framed) = self.meshtastic.build_serial_frame(&fr) {
+                        uart.set_active(self.serial_source);
+                        let _ = uart.write(&framed);
+                    }
+                } else {
+                    if !self.ble.phone_has_room(client) {
+                        break;
+                    }
+                    let Some(fr) = self.meshtastic.poll_dump(client) else { break };
+                    self.meshtastic.rx_count = self.meshtastic.rx_count.wrapping_add(1);
+                    self.ble.send_reply(client, &fr, self.meshtastic.rx_count);
+                    if !self.meshtastic.dump_clients().contains(&client) {
+                        self.ble.end_setup(client, self.meshtastic.rx_count);
+                    }
                 }
-                n += 1;
             }
         }
+        self.ble.nudge_phones(now, self.meshtastic.rx_count);
         // Our own battery / channel figures for the app.
         if let Some(due) = self.mt_next_app_telemetry {
             if (now.wrapping_sub(due) as i32) >= 0 {
@@ -3977,7 +3991,7 @@ fn run_lunarcore() -> ! {
         while let Some(packet) = lunarcore.ble.read_with_service() {
             match packet.service {
                 ServiceType::Meshtastic => {
-                    lunarcore.handle_meshtastic_ble(&packet.data, &serial);
+                    lunarcore.handle_meshtastic_ble(packet.conn_handle, &packet.data, &serial);
                 }
                 ServiceType::Nus => {
                     let this_link = McLink::Ble(packet.conn_handle);
@@ -4191,12 +4205,6 @@ fn run_lunarcore() -> ! {
                 log::info!("BLE stream client gone");
                 lunarcore.reset_protocol();
             }
-            if lunarcore.prev_ble_connections > 0 && ble_now == 0 {
-                // Drop any queued Meshtastic fromRadio data so a future client
-                // doesn't read another session's leftovers.
-                lunarcore.ble.clear_from_radio_queue();
-            }
-            lunarcore.prev_ble_connections = ble_now;
         }
 
         if let Some(wake_s) = lunarcore.power_off.take() {
