@@ -1070,7 +1070,52 @@ mod nimble_glue {
         fn ble_store_config_init();
     }
 
+    // The conversion depends on this layout.
+    const _: () = {
+        assert!(core::mem::size_of::<ble_store_value_sec>() == crate::bonds::RECORD);
+        assert!(core::mem::offset_of!(ble_store_value_sec, bond_count) == 8);
+        assert!(core::mem::offset_of!(ble_store_value_sec, key_size) == 10);
+        assert!(core::mem::offset_of!(ble_store_value_sec, ediv) == 12);
+        assert!(core::mem::offset_of!(ble_store_value_sec, rand_num) == 16);
+    };
+
+    /// Rewrite pairings saved by Igigi up to v1.7.1, see `bonds.rs`. Each
+    /// one is replaced in a single step, so a power cut does no harm.
+    unsafe fn convert_old_pairings() {
+        let mut h: nvs_handle_t = 0;
+        if nvs_open(c"nimble_bond".as_ptr(), nvs_open_mode_t_NVS_READWRITE, &mut h) != ESP_OK {
+            return;
+        }
+        let mut done = 0;
+        for kind in ["our_sec", "peer_sec"] {
+            for i in 1..=CONFIG_BT_NIMBLE_MAX_BONDS as u16 {
+                let mut key: heapless::String<16> = heapless::String::new();
+                let _ = core::fmt::write(&mut key, format_args!("{}_{}\0", kind, i));
+                let mut rec = [0u8; crate::bonds::RECORD];
+                let mut len = rec.len();
+                if nvs_get_blob(h, key.as_ptr().cast(), rec.as_mut_ptr().cast(), &mut len) != ESP_OK
+                    || len != rec.len()
+                    || !crate::bonds::convert(&mut rec, i)
+                {
+                    continue;
+                }
+                let rc = nvs_set_blob(h, key.as_ptr().cast(), rec.as_ptr().cast(), rec.len());
+                if rc == ESP_OK {
+                    done += 1;
+                } else {
+                    ::log::error!("[BLE] could not convert a saved pairing ({})", rc);
+                }
+            }
+        }
+        if done > 0 {
+            let rc = nvs_commit(h);
+            ::log::info!("[BLE] converted {} saved pairing keys (rc {})", done, rc);
+        }
+        nvs_close(h);
+    }
+
     pub unsafe fn store_init() {
+        convert_old_pairings();
         ble_store_config_init();
         let cfg = &mut *core::ptr::addr_of_mut!(ble_hs_cfg);
         STORE_READ = cfg.store_read_cb;
@@ -1133,6 +1178,7 @@ mod nimble_glue {
             let peer = match obj_type as u32 {
                 BLE_STORE_OBJ_TYPE_CCCD => (*value).cccd.peer_addr,
                 BLE_STORE_OBJ_TYPE_PEER_ADDR => (*value).rpa_rec.peer_addr,
+                BLE_STORE_OBJ_TYPE_CSFC => (*value).csfc.peer_addr,
                 _ => return write(obj_type, value),
             };
             let mut k: ble_store_key = core::mem::zeroed();
@@ -1269,6 +1315,30 @@ mod nimble_glue {
         }
     }
 
+    /// Since ESP-IDF 5.2.8 the connect event waits for the other side's
+    /// feature list. It can come after other events of the connection, and
+    /// its status is that of the list: Bluetooth 4.0 devices do not know the
+    /// question and get an error although they are connected. So take a
+    /// connection as such when NimBLE knows it.
+    unsafe fn note_connection(conn_handle: u16) {
+        if ble_gap_conn_find(conn_handle, core::ptr::null_mut()) != 0 {
+            return;
+        }
+        let new = critical_section::with(|cs| {
+            let mut st = BLE_STATE.borrow(cs).borrow_mut();
+            let Some(s) = st.as_mut() else { return false };
+            let new = s.find_connection(conn_handle).is_none();
+            if new {
+                s.add_connection(conn_handle);
+            }
+            new
+        });
+        if new {
+            push_event(BleEvent::Connected { conn_handle });
+            ::log::info!("[BLE] Connected (handle {})", conn_handle);
+        }
+    }
+
     pub unsafe extern "C" fn gap_event_callback(
         event: *mut ble_gap_event,
         _arg: *mut core::ffi::c_void,
@@ -1280,19 +1350,15 @@ mod nimble_glue {
                 // Advertising stops on connect regardless of the outcome here;
                 // the main loop restarts it while slots remain.
                 ADVERTISING.store(false, Ordering::SeqCst);
-                if connect.status == 0 {
-                    critical_section::with(|cs| {
-                        if let Some(state) = BLE_STATE.borrow(cs).borrow_mut().as_mut() {
-                            state.add_connection(connect.conn_handle);
-                        }
-                    });
-                    push_event(BleEvent::Connected { conn_handle: connect.conn_handle });
-                    ::log::info!("[BLE] Connected (handle {})", connect.conn_handle);
-                }
+                note_connection(connect.conn_handle);
             }
             BLE_GAP_EVENT_DISCONNECT => {
                 let disconnect = event.__bindgen_anon_1.disconnect;
                 let conn_handle = disconnect.conn.conn_handle;
+                // There may have been no connect event before.
+                if ble_gap_adv_active() == 0 {
+                    ADVERTISING.store(false, Ordering::SeqCst);
+                }
                 critical_section::with(|cs| {
                     if let Some(state) = BLE_STATE.borrow(cs).borrow_mut().as_mut() {
                         state.remove_connection(conn_handle);
@@ -1304,6 +1370,7 @@ mod nimble_glue {
             }
             BLE_GAP_EVENT_MTU => {
                 let mtu_event = event.__bindgen_anon_1.mtu;
+                note_connection(mtu_event.conn_handle);
                 critical_section::with(|cs| {
                     if let Some(state) = BLE_STATE.borrow(cs).borrow_mut().as_mut() {
                         if let Some(conn) = state.find_connection(mtu_event.conn_handle) {
@@ -1319,6 +1386,7 @@ mod nimble_glue {
             BLE_GAP_EVENT_SUBSCRIBE => {
                 let subscribe = event.__bindgen_anon_1.subscribe;
                 let conn_handle = subscribe.conn_handle;
+                note_connection(conn_handle);
                 let attr_handle = subscribe.attr_handle;
                 let notify_on = subscribe.cur_notify() != 0;
                 let nus_tx = nus_tx_handle();
@@ -1366,6 +1434,7 @@ mod nimble_glue {
             }
             BLE_GAP_EVENT_ENC_CHANGE => {
                 let enc = event.__bindgen_anon_1.enc_change;
+                note_connection(enc.conn_handle);
                 let mut desc: ble_gap_conn_desc = core::mem::zeroed();
                 // Encryption alone is not enough: without the PIN anyone
                 // could have asked for it.
@@ -1403,6 +1472,7 @@ mod nimble_glue {
             }
             BLE_GAP_EVENT_PASSKEY_ACTION => {
                 let pk = event.__bindgen_anon_1.passkey;
+                note_connection(pk.conn_handle);
                 let mut io: ble_sm_io = core::mem::zeroed();
                 io.action = pk.params.action;
                 if pk.params.action as u32 == BLE_SM_IOACT_DISP {

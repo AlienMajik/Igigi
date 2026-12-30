@@ -211,7 +211,7 @@ if extra == "both":
     finish()
 
 if extra == "bond":
-    if count() > 3:
+    if count() > 5:
         sys.exit("bond table full: this would push out one of your phones")
     tell("k")
     tell("b")

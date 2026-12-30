@@ -1,6 +1,34 @@
 # Igigi (formerly LunarCore) — Working State & TODO
 
-Snapshot: 2026-12-29. Firmware **v1.7.1**, runs on Heltec WiFi LoRa 32 **V4**.
+Snapshot: 2026-12-30. Firmware **v1.7.2**, runs on Heltec WiFi LoRa 32 **V4**.
+
+## v1.7.2 — ESP-IDF 5.2.8 (2026-12-30)
+
+ESP-IDF 5.2.1 -> 5.2.8, the last release of the 5.2 line. NimBLE moves by 231 commits, with fixes for
+CVE-2024-47248/47249/47250/51569, CVE-2025-62235 and CVE-2026-45811/45815/45816/46452. Of the
+others open in the v1.7.1 review, CVE-2025-52435 is in NimBLE's own controller (the ESP32-S3 uses
+Espressif's), -53470 in a UART driver Igigi does not use, and -53477 needs a faulty controller.
+
+What the update would have broken:
+- **Saved pairings.** `ble_store_value_sec` has a new field in the middle and the same size, so
+  NimBLE reads old records wrongly without noticing. `src/bonds.rs` rewrites them at start.
+  Going back to v1.7.1 or older needs new pairing.
+- **Our key store functions** (`store_init`) were replaced when NimBLE set up its store a second
+  time. `CONFIG_BT_NIMBLE_STATIC_TO_DYNAMIC=n` prevents that.
+- **Connections were ignored now and then.** The connect event now waits for the other side's
+  feature list and carries its status; Bluetooth 4.0 devices give 0x1A although connected. Seen in
+  2 of 4 reconnects; `note_connection` asks NimBLE instead. 8 of 8 after.
+
+Correction to v1.7.1: pairings made before it have no PIN, those for Reticulum included, and are
+not accepted any more. The board asks such a device to pair again with a PIN. With BlueZ that worked,
+but its next write hung until the board was removed there and paired again.
+
+After changing the ESP-IDF version, delete `target/xtensa-esp32s3-espidf/release/build/esp-idf-sys-*`.
+Otherwise the build can finish with the old version and say nothing.
+
+Tested on both boards (scripts: `tools/README.md`). Pairings made with v1.7.1 come back without a PIN after the update (both identities), all
+`ble_pairing.py` tests, app tests over USB, messages both ways in Meshtastic and MeshCore,
+Reticulum over USB and Bluetooth. Host tests 198 + 7 + 5 + 10.
 
 ## v1.7.1 — PIN pairing in every mode, random numbers (2026-12-29)
 
@@ -65,9 +93,7 @@ Known and left:
 - Meshtastic: ACKs can be forged, the clock can be set by others until an app sets it, stored MQTT
   password is readable by an authorised remote admin, XEdDSA signatures are not checked.
 - A stranger can still get in the way of Bluetooth by reconnecting all the time.
-- ESP-IDF is 5.2.1; 5.2.8 exists. CVE-2026-113781 (BLE Mesh) does not apply. The Apache NimBLE
-  CVEs fixed in 1.9.0 (CVE-2025-62235, -52435, -53470, -53477) are not yet checked against
-  Espressif's copy. Worth doing as its own step with a full retest.
+- ESP-IDF was 5.2.1: done in v1.7.2. 5.2.8 is the last 5.2 release, so a move to 5.4 or 5.5 comes next.
 - `session.rs`, `onion.rs` and friends from LunarCore are compiled but nothing calls them.
 
 ## v1.7.0 — Meshtastic 2.8.4 settings and modules, lost messages (2026-12-29)

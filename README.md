@@ -271,6 +271,7 @@ a full erase.
 | Blank screen in use | It sleeps after 5 minutes: press PRG. If it was powered off: press RST |
 | App cannot find it over Bluetooth | Close other apps that may hold the connection; look for the name in the table above; forget the old entry on the phone |
 | Reticulum app does not list it | Switch the board to Reticulum mode and pair first |
+| A device paired before v1.7.1 no longer gets in, or keeps dropping | That pairing had no PIN. Forget the board (`RNode XXXX` too) in the device's Bluetooth settings and pair again |
 | Meshtastic: messages to a node fail after it was reinstalled | It has a new key, and the board does not accept a new key for a node it knows. Remove the node in the app; it comes back with the new key |
 | It connects, then drops, or no PIN is asked | Forget the board in the phone's Bluetooth settings, then connect again and enter the PIN on the board's screen. *Pair Bluetooth* in the menu shows a new PIN. To start over, send `AT+BTUNPAIR` over USB and forget the board on every phone |
 | No other nodes | Same region and preset as your neighbours? Is the right network on screen? |
@@ -357,7 +358,7 @@ This is young software; do not rely on it for emergencies.
 ## Build from source
 
 On Linux with [Rust](https://rustup.rs), plus the
-[ESP-IDF prerequisites](https://docs.espressif.com/projects/esp-idf/en/v5.2.1/esp32s3/get-started/linux-macos-setup.html):
+[ESP-IDF prerequisites](https://docs.espressif.com/projects/esp-idf/en/v5.2.8/esp32s3/get-started/linux-macos-setup.html):
 
 ```bash
 git clone https://github.com/AlienMajik/Igigi.git && cd Igigi
@@ -384,7 +385,7 @@ Use `--after watchdog-reset`: a plain reset over native USB tends to land back i
 - `STATUS.md` holds the engineering notes; `tools/README.md` describes the scripts
 
 **Releasing:** set the version in `Cargo.toml` and `FIRMWARE_VERSION` in `src/main.rs`, rewrite
-`docs/release-notes.md`, commit, then push a matching tag such as `v1.7.1`. GitHub tests,
+`docs/release-notes.md`, commit, then push a matching tag such as `v1.7.2`. GitHub tests,
 builds and publishes it.
 
 ## Credits and license

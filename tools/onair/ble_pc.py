@@ -4,6 +4,7 @@ would: BlueZ asks for the PIN, this script types it.
 
   ble_pc.py pair IGIGI_PORT MODE     (MODE as in AT+MODE=; PIN read over USB)
   ble_pc.py reconnect IGIGI_PORT MODE
+  ble_pc.py upgrade IGIGI_PORT MODE  (paired, but the board asks for a PIN)
   ble_pc.py forget IGIGI_PORT MODE   (on this computer only)
 """
 import asyncio, re, sys, time
@@ -71,7 +72,7 @@ async def main():
     mgr = obj.get_interface("org.bluez.AgentManager1")
     await mgr.call_register_agent("/igigi/agent", "KeyboardOnly")
     await mgr.call_request_default_agent("/igigi/agent")
-    if what == "pair":
+    if what in ("pair", "upgrade"):
         agent.pin = int(re.search(r"PIN: (\d{6})", at("AT+BTPAIR")).group(1))
     t0 = time.time()
     async with BleakClient(dev, timeout=30) as c:

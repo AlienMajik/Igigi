@@ -6,6 +6,7 @@ mod protocol_router;
 mod meshtastic;
 mod rnode;
 mod ble;
+mod bonds;
 mod display;
 mod transport;
 mod session;
@@ -65,7 +66,7 @@ pub enum DecryptResult {
     },
 }
 
-const FIRMWARE_VERSION: &str = "Igigi v1.7.1";
+const FIRMWARE_VERSION: &str = "Igigi v1.7.2";
 const BAUD_RATE: u32 = 115200;
 const RX_BUFFER_SIZE: usize = 512;
 const DEFAULT_FREQUENCY: u32 = 915_000_000;

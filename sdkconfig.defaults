@@ -38,6 +38,10 @@ CONFIG_BT_NIMBLE_MAX_BONDS=6
 # silently forgets the oldest paired device, so it must never fill up first.
 CONFIG_BT_NIMBLE_MAX_CCCDS=24
 
+# With this on (the default since ESP-IDF 5.2.5) NimBLE sets up its key store
+# a second time and puts back its own functions in place of ours (ble.rs,
+# store_init), which keep unpaired devices out and the two identities apart.
+CONFIG_BT_NIMBLE_STATIC_TO_DYNAMIC=n
 CONFIG_ESP_TASK_WDT_EN=y
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=30
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
