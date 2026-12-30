@@ -398,10 +398,18 @@ It comes with no warranty.
 - Based on [LunarCore](https://github.com/STCisGOOD/lunarcore) (MIT, Copyright (c) 2026)
 - The MeshCore node is a port of [MeshCore](https://github.com/meshcore-dev/MeshCore)
   (MIT, Copyright (c) 2025 Scott Powell / rippleradios.com)
-- Behaviour of [Meshtastic](https://github.com/meshtastic/firmware) and
-  [RNode](https://github.com/markqvist/RNode_Firmware) firmware (both GPL-3.0) was matched
-  by reading their sources
+- The Reticulum mode (`src/rnode.rs`) follows the
+  [RNode firmware](https://github.com/markqvist/RNode_Firmware) by Mark Qvist
+  (GPL-3.0, Copyright (C) 2024 Mark Qvist) and was developed with reference to its source
+- The Meshtastic mode (`src/meshtastic/`) follows the
+  [Meshtastic firmware](https://github.com/meshtastic/firmware) by the Meshtastic
+  project and its contributors (GPL-3.0) and was developed with reference to its source
+- [Reticulum](https://github.com/markqvist/Reticulum), also by Mark Qvist, is what the RNode mode is for.
+  Igigi is only the radio: Reticulum itself runs in your app and is not part of Igigi.
+  It has its own license
 
-The MIT notices are in `THIRD-PARTY-NOTICES.md`.
+The notices are in `THIRD-PARTY-NOTICES.md`.
+
+Igigi is developed with the help of an AI assistant (Claude) and tested on real hardware by its owner.
 
 Not affiliated with or endorsed by Meshtastic, MeshCore or Reticulum.

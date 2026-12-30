@@ -1329,6 +1329,8 @@ impl Default for RNodeHandler {
 // Everything below follows markqvist/RNode_Firmware 1.86 (Framing.h, ROM.h,
 // Utilities.h, RNode_Firmware.ino) for the Heltec LoRa32 V4: command codes,
 // reply layouts, EEPROM image, airtime accounting and CSMA parameters.
+// RNode Firmware is Copyright (C) 2024 Mark Qvist, GPL-3.0-or-later. Rewritten
+// in Rust and changed for Igigi; see THIRD-PARTY-NOTICES.md.
 
 /// RNode firmware command bytes not covered by `RNodeCommand`.
 pub mod cmd {
