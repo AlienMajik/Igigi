@@ -201,11 +201,15 @@ pub enum UiAction {
     Announce,
     /// Show a Bluetooth pairing PIN (Reticulum mode).
     PairBluetooth,
+    /// Open the list of canned messages (the main loop knows them).
+    QuickMessages,
+    /// Send canned message number n.
+    SendMessage(usize),
     PowerOff,
 }
 
 const MENU_TIMEOUT_MS: u32 = 8_000;
-const SCREEN_SLEEP_MS: u32 = 300_000;
+pub const SCREEN_SLEEP_MS: u32 = 300_000;
 const TOAST_MS: u32 = 5_000;
 
 pub struct Ui {
@@ -219,10 +223,24 @@ pub struct Ui {
     toast_text: String<64>,
     seen_msg_count: u32,
     pub dirty: bool,
+    /// Canned messages to choose from while that list is open.
+    picks: Option<(usize, std::vec::Vec<std::string::String>)>,
+    pub sleep_ms: u32,
+    /// Turn the page by itself after this long; 0 = never.
+    pub carousel_ms: u32,
+    turned_at: u32,
 }
 
-const MENU_LABELS: [&str; 7] =
-    ["Meshtastic", "MeshCore", "Reticulum", "Send advert", "Pair Bluetooth", "Power off", "Back"];
+const MENU_LABELS: [&str; 8] = [
+    "Meshtastic",
+    "MeshCore",
+    "Reticulum",
+    "Send advert",
+    "Quick message",
+    "Pair Bluetooth",
+    "Power off",
+    "Back",
+];
 const MENU_ITEMS: usize = MENU_LABELS.len();
 /// Menu rows that fit on the screen.
 const MENU_ROWS: usize = 6;
@@ -240,7 +258,20 @@ impl Ui {
             toast_text: String::new(),
             seen_msg_count: 0,
             dirty: true,
+            picks: None,
+            sleep_ms: SCREEN_SLEEP_MS,
+            carousel_ms: 0,
+            turned_at: 0,
         }
+    }
+
+    pub fn open_messages(&mut self, list: &[&str], now: u32) {
+        let mut l: std::vec::Vec<std::string::String> =
+            list.iter().map(|t| t.chars().map(printable).take(20).collect()).collect();
+        l.push("Back".into());
+        self.picks = Some((0, l));
+        self.menu_since = now;
+        self.dirty = true;
     }
 
     pub fn page(&self) -> Page {
@@ -295,6 +326,16 @@ impl Ui {
             self.toast_until = now;
             return UiAction::None;
         }
+        if let Some((at, list)) = self.picks.as_mut() {
+            self.menu_since = now;
+            if ev == ButtonEvent::Short {
+                *at = (*at + 1) % list.len();
+                return UiAction::None;
+            }
+            let (at, last) = (*at, list.len() - 1);
+            self.picks = None;
+            return if at == last { UiAction::None } else { UiAction::SendMessage(at) };
+        }
         match (self.menu, ev) {
             (None, ButtonEvent::Short) => {
                 self.page = (self.page + 1) % PAGES.len();
@@ -323,8 +364,9 @@ impl Ui {
                         }
                     }
                     3 => UiAction::Announce,
-                    4 => UiAction::PairBluetooth,
-                    5 => UiAction::PowerOff,
+                    4 => UiAction::QuickMessages,
+                    5 => UiAction::PairBluetooth,
+                    6 => UiAction::PowerOff,
                     _ => UiAction::None,
                 }
             }
@@ -337,11 +379,26 @@ impl Ui {
             self.menu = None;
             self.dirty = true;
         }
+        if self.picks.is_some() && now.wrapping_sub(self.menu_since) > MENU_TIMEOUT_MS {
+            self.picks = None;
+            self.dirty = true;
+        }
+        if self.carousel_ms > 0
+            && self.awake
+            && self.menu.is_none()
+            && self.picks.is_none()
+            && now.wrapping_sub(self.last_input) > self.carousel_ms
+            && now.wrapping_sub(self.turned_at) > self.carousel_ms
+        {
+            self.turned_at = now;
+            self.page = (self.page + 1) % PAGES.len();
+            self.dirty = true;
+        }
         if msg_count != self.seen_msg_count {
             self.seen_msg_count = msg_count;
             self.dirty = true;
         }
-        if self.awake && now.wrapping_sub(self.last_input) > SCREEN_SLEEP_MS {
+        if self.awake && now.wrapping_sub(self.last_input) > self.sleep_ms {
             self.awake = false;
             self.dirty = true;
         }
@@ -362,7 +419,9 @@ impl Ui {
             let _ = d.power_on();
         }
         d.clear();
-        if let Some(sel) = self.menu {
+        if let Some((at, list)) = &self.picks {
+            draw_list(d, "SEND TO CHANNEL", list, *at);
+        } else if let Some(sel) = self.menu {
             self.draw_menu(d, data, sel);
         } else if let (Some(rn), Page::Home) = (&data.rn, self.page()) {
             self.draw_rnode(d, data, rn);
@@ -845,5 +904,23 @@ fn draw_wrapped_width<I2C, E>(
     }
     if !line.is_empty() && row < max_lines {
         d.draw_text(x, y + row * 10, &line);
+    }
+}
+
+fn draw_list<I2C, E>(d: &mut Display<I2C>, title: &str, list: &[std::string::String], sel: usize)
+where
+    I2C: embedded_hal::i2c::I2c<Error = E>,
+{
+    d.fill_rect(0, 0, DISPLAY_WIDTH, 9, true);
+    d.draw_text_inverted(2, 1, title);
+    let top = (sel + 1).saturating_sub(MENU_ROWS);
+    for (i, label) in list.iter().enumerate().skip(top).take(MENU_ROWS) {
+        let y = 10 + (i - top) * 9;
+        if i == sel {
+            d.fill_rect(0, y - 1, DISPLAY_WIDTH, 9, true);
+            d.draw_text_inverted(4, y, label);
+        } else {
+            d.draw_text(4, y, label);
+        }
     }
 }

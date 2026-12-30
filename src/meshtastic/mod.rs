@@ -8,6 +8,7 @@ pub mod settings;
 pub mod pkc;
 pub mod airtime;
 pub mod reliable;
+pub mod modules;
 
 pub use protobuf::*;
 pub use channel::*;
@@ -35,6 +36,13 @@ pub const MIC_SIZE: usize = 4;
 
 pub const DEFAULT_HOP_LIMIT: u8 = 3;
 
+/// Milliseconds from `at` to `now` on the wrapping uptime counter. A stamp
+/// taken moments after `now` was read counts as zero, not as 49 days.
+pub fn ms_since(now: u32, at: u32) -> u32 {
+    let d = now.wrapping_sub(at);
+    if (d as i32) < 0 && d > u32::MAX - 60_000 { 0 } else { d }
+}
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
@@ -50,6 +58,7 @@ pub enum PortNum {
     Waypoint = 8,
     Audio = 9,
     DetectionSensor = 10,
+    Alert = 11,
     Reply = 32,
     IpTunnelApp = 33,
     Paxcounter = 34,
@@ -79,6 +88,8 @@ impl From<u32> for PortNum {
             6 => PortNum::Admin,
             7 => PortNum::TextMessageCompressed,
             8 => PortNum::Waypoint,
+            10 => PortNum::DetectionSensor,
+            11 => PortNum::Alert,
             32 => PortNum::Reply,
             33 => PortNum::IpTunnelApp,
             64 => PortNum::Serial,
@@ -431,6 +442,16 @@ pub struct MeshtasticHandler {
     pub radio_dirty: bool,
     /// The app asked for a reboot in this many seconds.
     pub reboot_in_secs: Option<u32>,
+    pub shutdown_in_secs: Option<u32>,
+    /// The app imported (`Some`) or reset (`None`) the encryption key.
+    pub key_change: Option<Option<[u8; 32]>>,
+    /// The app asked to save, load or delete the on-board settings backup.
+    pub backup: Option<Backup>,
+    /// Fills a buffer from the hardware random generator.
+    pub rng: Option<fn(&mut [u8])>,
+    session: Option<([u8; 8], u32)>,
+    pub link: LinkStatus,
+    pub counters: Counters,
     /// Our name, key or position changed: tell the mesh soon.
     pub announce_user: bool,
     pub announce_position: bool,
@@ -441,7 +462,7 @@ pub struct MeshtasticHandler {
     parser: MeshtasticParser,
 
 
-    pending_responses: heapless::Deque<Vec<u8, MAX_MESSAGE_SIZE>, 40>,
+    pending_responses: alloc::collections::VecDeque<Vec<u8, MAX_MESSAGE_SIZE>>,
 
     config_request_id: u32,
 
@@ -460,6 +481,64 @@ pub struct OwnMetrics {
     pub air_util_tx: f32,
     pub uptime_secs: u32,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backup {
+    Save,
+    Restore,
+    Remove,
+}
+
+/// What the app is told about the board's connections.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LinkStatus {
+    pub ble: bool,
+    pub serial: bool,
+}
+
+/// Figures for `LocalStats`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Counters {
+    pub tx: u32,
+    pub rx: u32,
+    pub rx_bad: u32,
+    pub rx_dupe: u32,
+    pub relayed: u32,
+    pub relay_cancelled: u32,
+    pub tx_dropped: u32,
+    pub heap_total: u32,
+    pub heap_free: u32,
+    pub noise_floor: i32,
+}
+
+/// What to do with a queued relay another node just performed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overheard {
+    Cancel,
+    Late,
+    Keep,
+}
+
+const ROLE_ROUTER: u8 = 2;
+const ROLE_ROUTER_LATE: u8 = 11;
+const ROLE_CLIENT_BASE: u8 = 12;
+
+fn is_backbone(role: u64) -> bool {
+    [ROLE_ROUTER, ROLE_ROUTER_LATE, ROLE_CLIENT_BASE].iter().any(|&r| r as u64 == role)
+}
+
+/// Version of the stock firmware whose app protocol this one matches.
+pub const PROTOCOL_VERSION: &str = "2.8.4.igigi";
+
+/// `Routing.Error` values.
+pub const ERR_NO_INTERFACE: u8 = 4;
+pub const ERR_TOO_LARGE: u8 = 7;
+pub const ERR_DUTY_CYCLE: u8 = 9;
+const ERR_BAD_REQUEST: u8 = 32;
+const ERR_NOT_AUTHORIZED: u8 = 33;
+const ERR_UNKNOWN_KEY: u8 = 35;
+const ERR_BAD_SESSION: u8 = 36;
+const ERR_KEY_UNAUTHORIZED: u8 = 37;
 
 /// Longest route a traceroute records (stock `ROUTE_SIZE`).
 const ROUTE_SIZE: usize = 8;
@@ -511,7 +590,7 @@ impl MeshtasticHandler {
     /// Unix time now, or 0 while the clock is unknown.
     pub fn epoch_now(&self) -> u32 {
         match self.time_base {
-            Some((epoch, at)) => epoch.wrapping_add(self.now_ms.wrapping_sub(at) / 1000),
+            Some((epoch, at)) => epoch.wrapping_add(ms_since(self.now_ms, at) / 1000),
             None => 0,
         }
     }
@@ -521,7 +600,7 @@ impl MeshtasticHandler {
     pub fn tick(&mut self, now_ms: u32) {
         self.now_ms = now_ms;
         if let Some((epoch, at)) = self.time_base {
-            let elapsed = now_ms.wrapping_sub(at);
+            let elapsed = ms_since(now_ms, at);
             if elapsed > 24 * 60 * 60 * 1000 {
                 self.time_base = Some((epoch.wrapping_add(elapsed / 1000), now_ms));
             }
@@ -532,7 +611,7 @@ impl MeshtasticHandler {
     /// before the clock was set are back-dated from their uptime stamp.
     pub fn node_last_heard(&self, n: &nodedb::Node) -> u32 {
         match (n.heard_ms, self.time_base) {
-            (Some(h), Some(_)) => self.epoch_now().saturating_sub(self.now_ms.wrapping_sub(h) / 1000),
+            (Some(h), Some(_)) => self.epoch_now().saturating_sub(ms_since(self.now_ms, h) / 1000),
             _ => n.last_heard,
         }
     }
@@ -681,8 +760,10 @@ impl MeshtasticHandler {
     }
 
     /// Our position as a packet for the mesh.
-    pub fn create_own_position_packet(&mut self, to: u32, request_id: u32) -> Option<Vec<u8, 256>> {
-        let mut pos = self.own_position()?.to_vec();
+    /// How exact it is, or whether it goes out at all, is each channel's
+    /// "position precision" setting.
+    pub fn create_own_position_packet(&mut self, to: u32, request_id: u32, channel: u8) -> Option<Vec<u8, 256>> {
+        let mut pos = modules::blur_position(self.own_position()?, self.settings.position_precision(channel as usize))?;
         // Stamp a fixed position with the current time, as stock does.
         if self.settings.fixed_position && self.has_time() {
             let mut w = pb::W::new();
@@ -694,7 +775,7 @@ impl MeshtasticHandler {
             w.fixed32(4, self.epoch_now());
             pos = w.0;
         }
-        self.create_data_packet(to, PortNum::Position, &pos, request_id, false, 0)
+        self.create_data_packet(to, PortNum::Position, &pos, request_id, false, channel)
     }
 
     /// One of our own packets: Data { port, payload, request_id,
@@ -713,7 +794,7 @@ impl MeshtasticHandler {
             payload: Vec::from_slice(payload).ok()?,
             request_id,
             want_response,
-            bitfield: Some((want_response as u32) << 1),
+            bitfield: Some(self.settings.bitfield(want_response)),
             ..Default::default()
         };
         let encoded = protobuf::encode_data(&data)?;
@@ -928,12 +1009,19 @@ impl MeshtasticHandler {
             pending_complete: None,
             radio_dirty: false,
             reboot_in_secs: None,
+            shutdown_in_secs: None,
+            key_change: None,
+            backup: None,
+            rng: None,
+            session: None,
+            link: LinkStatus::default(),
+            counters: Counters::default(),
             announce_user: false,
             announce_position: false,
             nonce_state: node_id ^ 0x9E37_79B9,
             config_requests: 0,
             parser: MeshtasticParser::new(),
-            pending_responses: heapless::Deque::new(),
+            pending_responses: alloc::collections::VecDeque::new(),
             config_request_id: 0,
             config_channel_index: 0,
         }
@@ -1051,7 +1139,7 @@ impl MeshtasticHandler {
         let data = DataPayload {
             port,
             payload: Vec::from_slice(payload).ok()?,
-            bitfield: Some(0),
+            bitfield: Some(self.settings.bitfield(false)),
             ..Default::default()
         };
         let encoded = protobuf::encode_data(&data)?;
@@ -1066,7 +1154,11 @@ impl MeshtasticHandler {
 
 
     pub fn create_position_packet(&mut self) -> Option<Vec<u8, 256>> {
-        self.create_own_position_packet(0xFFFF_FFFF, 0)
+        {
+            // The first channel that shares positions, as stock does.
+            let ch = (0..8).find(|&c| self.settings.position_precision(c) > 0)?;
+            self.create_own_position_packet(0xFFFF_FFFF, 0, ch as u8)
+        }
     }
 
 
@@ -1163,6 +1255,271 @@ impl MeshtasticHandler {
         )?;
         self.tx_count += 1;
         Some(lora_packet)
+    }
+
+    /// A frame on `channel` that carries another node's number as sender
+    /// (store & forward replays messages under their author's name).
+    pub fn create_packet_as(&mut self, from: u32, to: u32, channel: u8, hops: u8, data: &[u8]) -> Option<Vec<u8, 256>> {
+        let id = self.next_packet_id();
+        let ch = self.channel_by_index(channel);
+        let enc = ch.encrypt(id, from, data)?;
+        let hash = ch.hash();
+        self.tx_count += 1;
+        packet::build_lora_packet(from, to, id, hash, hops.min(7), false, &enc)
+    }
+
+    /// FromRadio { clientNotification }: a message the app shows its user.
+    pub fn encode_notification(&self, level: u8, kind: u8, text: &str, reply_id: u32) -> Option<Vec<u8, MAX_MESSAGE_SIZE>> {
+        let mut n = pb::W::new();
+        n.varint_nz(1, reply_id as u64)
+            .fixed32(2, self.epoch_now())
+            .varint(3, level as u64)
+            .bytes(4, text.as_bytes())
+            .varint_nz(5, kind as u64);
+        from_radio(16, &n.0)
+    }
+
+    /// `Telemetry { local_stats }` for the attached app.
+    pub fn local_stats_fromradio(&mut self) -> Option<Vec<u8, MAX_MESSAGE_SIZE>> {
+        let (m, c) = (self.metrics, self.counters);
+        let now = self.epoch_now();
+        let online = if now == 0 {
+            0
+        } else {
+            self.db.nodes.iter().filter(|n| now.saturating_sub(self.node_last_heard(n)) < 7200).count()
+        };
+        let mut l = pb::W::new();
+        l.varint(1, m.uptime_secs as u64)
+            .float(2, m.channel_utilization)
+            .float(3, m.air_util_tx)
+            .varint(4, c.tx as u64)
+            .varint(5, c.rx as u64)
+            .varint(6, c.rx_bad as u64)
+            .varint(7, online as u64 + 1)
+            .varint(8, self.db.len() as u64 + 1)
+            .varint(9, c.rx_dupe as u64)
+            .varint(10, c.relayed as u64)
+            .varint(11, c.relay_cancelled as u64)
+            .varint(12, c.heap_total as u64)
+            .varint(13, c.heap_free as u64)
+            .varint(14, c.tx_dropped as u64)
+            .int32(15, c.noise_floor);
+        let mut t = pb::W::new();
+        t.fixed32(1, now).msg(6, &l);
+        self.local_fromradio(PortNum::Telemetry, &t.0)
+    }
+
+    fn local_fromradio(&mut self, port: PortNum, payload: &[u8]) -> Option<Vec<u8, MAX_MESSAGE_SIZE>> {
+        let pkt = MeshPacket {
+            from: self.node_id,
+            to: 0xFFFF_FFFF,
+            id: self.next_packet_id(),
+            hop_limit: 0,
+            rx_time: self.epoch_now(),
+            priority: Priority::Background,
+            payload: PacketPayload::Decoded(DataPayload {
+                port,
+                port_num: port as u32,
+                payload: Vec::from_slice(payload).ok()?,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        encode_fromradio_packet(&pkt)
+    }
+
+    fn is_favorite(&self, num: u32) -> bool {
+        self.db.get(num).map_or(false, |n| n.favorite)
+    }
+
+    fn role_of(&self, num: u32) -> u64 {
+        self.db.get(num).and_then(|n| pb::find_num(&n.user, 7)).unwrap_or(0)
+    }
+
+    /// Relay ahead of the clients: routers always, a base station for its
+    /// own favourites when it hears them directly.
+    pub fn relays_early(&self, from: u32, direct: bool) -> bool {
+        match self.settings.role {
+            ROLE_ROUTER => true,
+            ROLE_CLIENT_BASE => direct && self.is_favorite(from) && !is_backbone(self.role_of(from)),
+            _ => false,
+        }
+    }
+
+    pub fn on_overheard_relay(&self, from: u32, to: u32) -> Overheard {
+        match self.settings.role {
+            ROLE_ROUTER => Overheard::Keep,
+            ROLE_ROUTER_LATE => Overheard::Late,
+            ROLE_CLIENT_BASE if self.is_favorite(from) || self.is_favorite(to) => Overheard::Late,
+            _ => Overheard::Cancel,
+        }
+    }
+
+    /// Between two favourite routers a packet does not use up a hop. The
+    /// header names the relayer by its last byte only: it has to be clear
+    /// who that is.
+    pub fn keeps_hops(&self, relayer: u8) -> bool {
+        if !is_backbone(self.settings.role as u64) || relayer == 0 {
+            return false;
+        }
+        let mut with_byte = self.db.nodes.iter().filter(|n| n.num as u8 == relayer);
+        match (with_byte.next(), with_byte.next()) {
+            (Some(n), None) => n.favorite && is_backbone(self.role_of(n.num)),
+            _ => false,
+        }
+    }
+
+    /// A message picked on the board: the frame, and the copy for the app.
+    pub fn create_canned_message(&mut self, text: &str) -> Option<(Vec<u8, 256>, Vec<u8, MAX_MESSAGE_SIZE>)> {
+        let mut body: Vec<u8, 237> = Vec::from_slice(text.as_bytes()).ok()?;
+        if self.settings.module_on(settings::module::CANNED, 11) {
+            body.push(7).ok()?;
+        }
+        let air = self.create_data_packet(0xFFFF_FFFF, PortNum::TextMessage, &body, 0, false, 0)?;
+        let sealed = packet::parse_lora_packet(&air)?;
+        let mut open = self.decrypt_packet(&sealed)?;
+        open.rx_time = self.epoch_now();
+        let copy = encode_fromradio_packet(&open)?;
+        Some((air, copy))
+    }
+
+    /// Does the rebroadcast mode let this packet through?
+    pub fn relay_mode_allows(&self, pkt: &MeshPacket) -> bool {
+        let decoded = match pkt.payload {
+            PacketPayload::Decoded(ref d) => Some(d.port_num),
+            _ => None,
+        };
+        match self.settings.rebroadcast_mode {
+            // LOCAL_ONLY: only what our own channels can read
+            2 => decoded.is_some(),
+            // KNOWN_ONLY: ... and only from nodes we know by name
+            3 => decoded.is_some() && self.db.get(pkt.from).map_or(false, |n| n.has_user()),
+            4 => false,
+            // CORE_PORTNUMS_ONLY
+            5 => decoded.map_or(true, |p| matches!(p, 1 | 3 | 4 | 5 | 6 | 7 | 8 | 11 | 12 | 35 | 65 | 67 | 70)),
+            _ => true,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // MQTT, carried by the phone ("proxy to client")
+    // ------------------------------------------------------------------
+
+    fn mqtt_on(&self) -> bool {
+        self.settings.module_on(settings::module::MQTT, 1) && self.settings.module_on(settings::module::MQTT, 9)
+    }
+
+    fn mqtt_root(&self) -> &str {
+        match core::str::from_utf8(self.settings.module_bytes(settings::module::MQTT, 8)) {
+            Ok(r) if !r.is_empty() => r,
+            _ => "msh",
+        }
+    }
+
+    fn mqtt_public_server(&self) -> bool {
+        matches!(self.settings.module_bytes(settings::module::MQTT, 2), b"" | b"mqtt.meshtastic.org")
+    }
+
+    /// A frame we sent or heard, wrapped for the MQTT server the phone is
+    /// connected to. `None` when it is not to be uploaded.
+    pub fn mqtt_uplink(&mut self, raw: &[u8]) -> Option<Vec<u8, MAX_MESSAGE_SIZE>> {
+        if !self.mqtt_on() || !(0..8).any(|i| self.settings.channel_flag(i, 5)) {
+            return None;
+        }
+        let sealed = packet::parse_lora_packet(raw)?;
+        if sealed.via_mqtt {
+            return None;
+        }
+        let ours = sealed.from == self.node_id;
+        let open = self.decrypt_packet(&sealed)?;
+        let port = match open.payload {
+            PacketPayload::Decoded(ref d) => {
+                // Other people's traffic only with their consent.
+                if !ours && self.mqtt_public_server() && d.bitfield.unwrap_or(0) & 1 == 0 {
+                    return None;
+                }
+                Some(d.port_num)
+            }
+            _ => None,
+        };
+        if self.mqtt_public_server() && matches!(port, Some(10) | Some(66)) {
+            return None;
+        }
+        let pki = open.pki_encrypted || (port.is_none() && sealed.channel == 0 && sealed.to != 0xFFFF_FFFF);
+        if !pki && (port.is_none() || !self.settings.channel_flag(open.channel as usize, 5)) {
+            return None;
+        }
+        let encrypted = self.settings.module_on(settings::module::MQTT, 5);
+        // Admin messages carry keys: only ever as they went over the air.
+        let body = if encrypted || port == Some(6) {
+            encode_fromradio_packet(&sealed)?
+        } else {
+            port?;
+            encode_fromradio_packet(&open)?
+        };
+        let mut packet = pb::W(pb::find_bytes(&body, 2)?.to_vec());
+        if pki && pb::find_num(&packet.0, 17).is_none() {
+            packet.varint(17, 1);
+        }
+        let name: alloc::string::String =
+            if pki { "PKI".into() } else { self.settings.channel_name(open.channel as usize).into() };
+        let id = format_node_id(self.node_id);
+        let mut env = pb::W::new();
+        env.msg(1, &packet).bytes(2, name.as_bytes()).bytes(3, id.as_bytes());
+        let topic = alloc::format!("{}/2/e/{}/{}", self.mqtt_root(), name, id.as_str());
+        let mut m = pb::W::new();
+        m.bytes(1, topic.as_bytes()).bytes(2, &env.0);
+        from_radio(14, &m.0)
+    }
+
+    /// A message the phone received from the MQTT server, turned back into
+    /// the LoRa frame it came from, marked "via MQTT".
+    fn mqtt_downlink(&self, message: &[u8]) -> Option<Vec<u8, 256>> {
+        if !self.mqtt_on() {
+            return None;
+        }
+        let env = pb::find_bytes(message, 2)?;
+        let mp = pb::find_bytes(env, 1)?;
+        let name = core::str::from_utf8(pb::find_bytes(env, 2)?).ok()?;
+        if pb::find_bytes(env, 3)? == format_node_id(self.node_id).as_bytes() {
+            return None;
+        }
+        let num = |f| pb::find_num(mp, f).unwrap_or(0) as u32;
+        let (from, to, id) = (num(1), num(2), num(6));
+        if from == 0 || id == 0 || from == self.node_id || num(9) > 7 || num(15) > 7 {
+            return None;
+        }
+        let index = (0..8).find(|&i| self.settings.channel_flag(i, 6) && self.settings.channel_name(i) == name);
+        let (hash, payload): (u8, Vec<u8, 256>) = if name == "PKI" {
+            // Only useful if some channel accepts downlink at all, and only
+            // for us or between nodes we both know.
+            if !(0..8).any(|i| self.settings.channel_flag(i, 6)) {
+                return None;
+            }
+            let known = |n| self.db.get(n).map_or(false, |x| x.has_user());
+            if to != self.node_id && !(known(from) && known(to)) {
+                return None;
+            }
+            (0, Vec::from_slice(pb::find_bytes(mp, 5)?).ok()?)
+        } else {
+            let ch = self.channel_by_index(index? as u8);
+            match pb::find_bytes(mp, 5) {
+                Some(sealed) => (ch.hash(), Vec::from_slice(sealed).ok()?),
+                None => {
+                    let d = pb::find_bytes(mp, 4)?;
+                    let encrypted_only = self.settings.module_on(settings::module::MQTT, 5);
+                    if encrypted_only || pb::find_num(d, 1) == Some(6) {
+                        return None;
+                    }
+                    (ch.hash(), ch.encrypt(id, from, d)?)
+                }
+            }
+        };
+        // The public server must not flood the local mesh.
+        let hops = if self.mqtt_public_server() { 0 } else { num(9) as u8 };
+        let mut f = packet::build_lora_packet(from, to, id, hash, hops, num(10) != 0, &payload)?;
+        f[12] = (f[12] & 0x1F) | (num(15) as u8) << 5 | 0x10;
+        Some(f)
     }
 
     /// FromRadio routing ACK for the app: "packet `request_id` was heard".
@@ -1509,13 +1866,51 @@ impl MeshtasticHandler {
                     // The app's send-queue logic waits for a QueueStatus after
                     // every enqueued packet; without it, sends stall.
                     if let Some(qs) = self.encode_queue_status(pkt.id) {
-                        let _ = self.pending_responses.push_front(qs);
+                        self.pending_responses.push_front(qs);
+                    }
+                    let mut pkt = pkt;
+                    if pkt.port == PortNum::Position {
+                        // The channel decides how exactly we may be found.
+                        let bits = self.settings.position_precision(pkt.channel as usize);
+                        match modules::blur_position(&pkt.payload, bits) {
+                            Some(p) => {
+                                let mut w = pb::W::new();
+                                for (f, v) in pb::R::new(&pkt.data_raw) {
+                                    if f == 2 { w.bytes(2, &p); } else { w.val(f, v); }
+                                }
+                                pkt.data_raw = Vec::from_slice(&w.0).ok()?;
+                            }
+                            None => {
+                                if let Some(nak) = self.encode_app_nak(pkt.id, ERR_NOT_AUTHORIZED) {
+                                    self.pending_responses.push_back(nak);
+                                }
+                                return None;
+                            }
+                        }
                     }
                     // Stock adds the Data bitfield to everything it sends;
                     // receivers use it to trust hop counts.
                     let mut data = pkt.data_raw.clone();
                     if pb::find_num(&data, 9).is_none() {
-                        let _ = data.extend_from_slice(&[0x48, (pkt.want_response as u8) << 1]);
+                        let _ = data.extend_from_slice(&[0x48, self.settings.bitfield(pkt.want_response) as u8]);
+                    }
+                    if pkt.pki && !matches!(pkt.port, PortNum::Position | PortNum::NodeInfo | PortNum::Routing | PortNum::Traceroute) {
+                        // The app may know a key this board has forgotten.
+                        if let (Some(k), None) = (pkt.public_key, self.db.get(pkt.to).and_then(|n| n.public_key())) {
+                            let mut user = pb::W(self.db.get(pkt.to).map_or(alloc::vec::Vec::new(), |n| n.user.to_vec()));
+                            user.bytes(8, &k);
+                            self.db.set_user(pkt.to, &user.0);
+                        }
+                        // Never fall back to the shared channel key for
+                        // something meant for one person's eyes.
+                        if self.pkc_key_for(pkt.to, &data).is_none() {
+                            let known = self.db.get(pkt.to).and_then(|n| n.public_key()).is_some();
+                            let reason = if known { ERR_TOO_LARGE } else { ERR_UNKNOWN_KEY };
+                            if let Some(nak) = self.encode_app_nak(pkt.id, reason) {
+                                self.pending_responses.push_back(nak);
+                            }
+                            return None;
+                        }
                     }
                     let hops = if pkt.hop_limit == 0 { self.settings.hop_limit } else { pkt.hop_limit };
                     self.create_packet_raw(pkt.to, pkt.id, pkt.channel, hops, pkt.want_ack, &data)
@@ -1535,6 +1930,12 @@ impl MeshtasticHandler {
                 self.reset_parser();
                 None
             }
+
+            // mqttClientProxyMessage
+            (6, 2) => self.mqtt_downlink(pb::find_bytes(payload, 6)?).map(ToRadioResponse::Inject),
+
+            // heartbeat: stock answers with its queue status
+            (7, 2) => self.encode_queue_status(0).map(ToRadioResponse::FromRadio),
 
             _ => None,
         }
@@ -1576,7 +1977,7 @@ impl MeshtasticHandler {
             ..Default::default()
         };
         if let Some(encoded) = encode_fromradio_packet(&response) {
-            let _ = self.pending_responses.push_front(encoded);
+            self.pending_responses.push_front(encoded);
         }
     }
 
@@ -1611,115 +2012,288 @@ impl MeshtasticHandler {
         // Admin: the app blocks its connection flow on the GETs (it retries
         // canned-messages/ringtone and disconnects if unanswered); the SETs
         // are applied here and saved by the main loop.
+        let mut error = 0;
         if pkt.port == PortNum::Admin && !pkt.payload.is_empty() {
-            let mut resp = pb::W::new();
             let payload = pkt.payload.clone();
-            for (field, v) in pb::R::new(&payload) {
-                match field {
-                    // get_channel_request carries index + 1
-                    1 => {
-                        let idx = (v.as_u32() as usize).saturating_sub(1);
-                        resp.msg(2, &self.settings.encode_channel(idx));
-                    }
-                    3 => {
-                        resp.bytes(4, &self.encode_user());
-                    }
-                    5 => {
-                        let section = (v.as_u32().min(20) as u8) + 1;
-                        resp.msg(6, &self.settings.encode_config(section, self.public_key.as_ref()));
-                    }
-                    7 => {
-                        let mut module = pb::W::new();
-                        module.bytes(v.as_u32().min(30) + 1, &[]);
-                        resp.msg(8, &module);
-                    }
-                    10 => {
-                        resp.bytes(11, b"");
-                    }
-                    12 => {
-                        resp.bytes(13, &self.encode_metadata_body());
-                    }
-                    14 => {
-                        resp.bytes(15, b"");
-                    }
-                    16 => {
-                        resp.bytes(17, b"");
-                    }
-                    32 => self.apply_set_owner(v.as_bytes()),
-                    33 => {
-                        let a = self.settings.apply_set_channel(v.as_bytes());
-                        if a.channels {
-                            self.sync_channels();
-                        }
-                        self.radio_dirty |= a.radio;
-                    }
-                    34 => {
-                        let role = self.settings.role;
-                        let a = self.settings.apply_set_config(v.as_bytes());
-                        if a.radio {
-                            // The default channel name follows the preset.
-                            self.sync_channels();
-                        }
-                        self.radio_dirty |= a.radio;
-                        self.announce_user |= role != self.settings.role;
-                    }
-                    38 => self.db.remove(v.as_u32()),
-                    39 | 40 => {
-                        if let Some(n) = self.db.get_mut(v.as_u32()) {
-                            n.favorite = field == 39;
-                            self.db.dirty = true;
-                            self.db.dirty_new = true;
-                        }
-                    }
-                    41 => {
-                        self.settings.set_fixed_position(v.as_bytes());
-                        self.announce_position = true;
-                    }
-                    42 => self.settings.remove_fixed_position(),
-                    43 => self.set_time(v.as_u32(), true),
-                    47 | 48 => {
-                        if let Some(n) = self.db.get_mut(v.as_u32()) {
-                            n.ignored = field == 47;
-                            self.db.dirty = true;
-                            self.db.dirty_new = true;
-                        }
-                    }
-                    // factory_reset_device / factory_reset_config
-                    94 | 99 => {
-                        self.settings = settings::Settings::default();
-                        self.settings.dirty = true;
-                        self.db.clear();
-                        self.sync_channels();
-                        self.radio_dirty = true;
-                        self.reboot_in_secs = Some(3);
-                    }
-                    // reboot_seconds
-                    97 => {
-                        let secs = v.as_u64() as i64 as i32;
-                        if secs >= 0 {
-                            self.reboot_in_secs = Some(secs.clamp(1, 600) as u32);
-                        }
-                    }
-                    100 => self.db.clear(),
-                    _ => {}
+            if self.settings.is_managed() && !admin_is_request(&payload) {
+                error = ERR_NOT_AUTHORIZED;
+            } else {
+                let (resp, e) = self.handle_admin(&payload);
+                error = e;
+                if !resp.is_empty() {
+                    self.queue_local_reply(reply_to, PortNum::Admin, &resp.0, pkt.id, Priority::Reliable);
                 }
-            }
-            if !resp.is_empty() {
-                self.queue_local_reply(reply_to, PortNum::Admin, &resp.0, pkt.id, Priority::Reliable);
             }
         }
 
         // Implicit ACK: Routing{} (error NONE) with request_id = packet id
         if pkt.id != 0 {
-            self.queue_local_reply(reply_to, PortNum::Routing, &[], pkt.id, Priority::Ack);
+            let body = [0x18, error];
+            let body = if error == 0 { &[][..] } else { &body[..] };
+            self.queue_local_reply(reply_to, PortNum::Routing, body, pkt.id, Priority::Ack);
         }
 
         // QueueStatus first: the app's send path blocks on it
         if let Some(qs) = self.encode_queue_status(pkt.id) {
-            let _ = self.pending_responses.push_front(qs);
+            self.pending_responses.push_front(qs);
         }
 
         self.pending_responses.pop_front().map(ToRadioResponse::FromRadio)
+    }
+
+    /// One AdminMessage, from the attached app or an authorised remote node.
+    /// Returns the response (empty if there is none) and a `Routing.Error`.
+    #[inline(never)]
+    fn handle_admin(&mut self, payload: &[u8]) -> (pb::W, u8) {
+        let mut resp = pb::W::new();
+        let mut error = 0;
+        for (field, v) in pb::R::new(payload) {
+            match field {
+                // get_channel_request carries index + 1
+                1 => {
+                    let idx = (v.as_u32() as usize).saturating_sub(1);
+                    resp.msg(2, &self.settings.encode_channel(idx));
+                }
+                3 => {
+                    resp.bytes(4, &self.encode_user());
+                }
+                5 => {
+                    let section = (v.as_u32().min(20) as u8) + 1;
+                    resp.msg(6, &self.settings.encode_config(section, self.public_key.as_ref()));
+                }
+                7 => {
+                    resp.msg(8, &self.settings.encode_module(v.as_u32().min(30) as usize + 1));
+                }
+                10 => {
+                    resp.bytes(11, &self.settings.canned);
+                }
+                12 => {
+                    resp.bytes(13, &self.encode_metadata_body());
+                }
+                14 => {
+                    resp.bytes(15, &self.settings.ringtone);
+                }
+                16 => {
+                    let (mut b, mut s, mut c) = (pb::W::new(), pb::W::new(), pb::W::new());
+                    b.boolean(3, self.link.ble);
+                    s.varint(1, 115_200).boolean(2, self.link.serial);
+                    c.msg(3, &b).msg(4, &s);
+                    resp.msg(17, &c);
+                }
+                19 => {
+                    let mut pins = pb::W::new();
+                    for (f, v) in pb::R::new(&self.settings.modules[settings::module::REMOTE_HARDWARE]) {
+                        if f == 3 {
+                            let mut p = pb::W::new();
+                            p.varint(1, self.node_id as u64).bytes(2, v.as_bytes());
+                            pins.msg(1, &p);
+                        }
+                    }
+                    resp.msg(20, &pins);
+                }
+                24..=26 => {
+                    // Only the board's own flash (location 0) exists.
+                    if v.as_u32() == 0 {
+                        self.backup = Some(match field {
+                            24 => Backup::Save,
+                            25 => Backup::Restore,
+                            _ => Backup::Remove,
+                        });
+                    } else {
+                        error = ERR_BAD_REQUEST;
+                    }
+                }
+                32 => self.apply_set_owner(v.as_bytes()),
+                33 => {
+                    let a = self.settings.apply_set_channel(v.as_bytes());
+                    if a.channels {
+                        self.sync_channels();
+                    }
+                    self.radio_dirty |= a.radio;
+                }
+                34 => {
+                    let role = self.settings.role;
+                    if let Some(k) = pb::find_bytes(v.as_bytes(), 8).and_then(|s| pb::find_bytes(s, 2)) {
+                        if k.len() == 32 && k.iter().any(|&b| b != 0) {
+                            let mut key = [0u8; 32];
+                            key.copy_from_slice(k);
+                            key[0] &= 248;
+                            key[31] = (key[31] & 127) | 64;
+                            if self.private_key != Some(key) {
+                                self.set_private_key(key);
+                                self.key_change = Some(Some(key));
+                                self.announce_user = true;
+                            }
+                        }
+                    }
+                    let a = self.settings.apply_set_config(v.as_bytes());
+                    if a.radio {
+                        // The default channel name follows the preset.
+                        self.sync_channels();
+                    }
+                    self.radio_dirty |= a.radio;
+                    self.announce_user |= role != self.settings.role;
+                }
+                35 => {
+                    if !self.settings.apply_set_module(v.as_bytes()) {
+                        error = ERR_BAD_REQUEST;
+                    }
+                }
+                36 if v.as_bytes().len() <= 200 => {
+                    self.settings.canned = v.as_bytes().to_vec();
+                    self.settings.ext_dirty = true;
+                }
+                37 if v.as_bytes().len() <= 230 => {
+                    self.settings.ringtone = v.as_bytes().to_vec();
+                    self.settings.ext_dirty = true;
+                }
+                38 => self.db.remove(v.as_u32()),
+                39 | 40 => self.flag_node(v.as_u32(), |n| n.favorite = field == 39),
+                41 => {
+                    self.settings.set_fixed_position(v.as_bytes());
+                    self.announce_position = true;
+                }
+                42 => self.settings.remove_fixed_position(),
+                43 => self.set_time(v.as_u32(), true),
+                44 => {
+                    resp.bytes(45, &self.settings.ui_config);
+                }
+                46 if v.as_bytes().len() <= 400 => {
+                    self.settings.ui_config = v.as_bytes().to_vec();
+                    self.settings.ext_dirty = true;
+                }
+                47 | 48 => self.flag_node(v.as_u32(), |n| n.ignored = field == 47),
+                49 => self.flag_node(v.as_u32(), |n| n.muted = !n.muted),
+                // begin / commit edit: saving already waits for a pause
+                64 | 65 => {}
+                66 => {
+                    let c = v.as_bytes();
+                    let num = pb::find_num(c, 1).unwrap_or(0) as u32;
+                    if num == 0 || num == self.node_id {
+                        error = ERR_BAD_REQUEST;
+                        continue;
+                    }
+                    if let Some(u) = pb::find_bytes(c, 2) {
+                        self.db.set_user(num, u);
+                    }
+                    let ignore = pb::find_num(c, 3).unwrap_or(0) != 0;
+                    let verified = pb::find_num(c, 4).unwrap_or(0) != 0;
+                    self.db.entry(num);
+                    self.flag_node(num, |n| {
+                        n.ignored = ignore;
+                        // Keep a contact added on purpose from being evicted.
+                        n.favorite |= !ignore;
+                        n.verified |= verified;
+                    });
+                }
+                // factory_reset_device / factory_reset_config
+                94 | 99 => {
+                    let lna_fixed = self.settings.lna_fixed;
+                    self.settings = settings::Settings::default();
+                    self.settings.lna_fixed = lna_fixed;
+                    self.settings.dirty = true;
+                    self.settings.ext_dirty = true;
+                    self.db.clear();
+                    self.sync_channels();
+                    self.radio_dirty = true;
+                    if field == 94 {
+                        self.key_change = Some(None);
+                    }
+                    self.reboot_in_secs = Some(3);
+                }
+                97 | 98 => {
+                    let secs = v.as_u64() as i64 as i32;
+                    if secs >= 0 {
+                        let secs = Some(secs.clamp(1, 600) as u32);
+                        if field == 97 {
+                            self.reboot_in_secs = secs;
+                        } else {
+                            self.shutdown_in_secs = secs;
+                        }
+                    }
+                }
+                100 => self.db.clear(),
+                101 => {} // session passkey, checked by the caller
+                // Responses need no answer; anything else is not offered here.
+                2 | 4 | 6 | 8 | 11 | 13 | 15 | 17 | 20 | 45 => {}
+                _ => error = ERR_BAD_REQUEST,
+            }
+        }
+        (resp, error)
+    }
+
+    fn flag_node(&mut self, num: u32, f: impl FnOnce(&mut nodedb::Node)) {
+        if let Some(n) = self.db.get_mut(num) {
+            f(n);
+            self.db.dirty = true;
+            self.db.dirty_new = true;
+        }
+    }
+
+    /// An AdminMessage that arrived over the air for this node. Only a node
+    /// whose public key is one of ours to obey is served, only under
+    /// public-key encryption, and every change needs the session key that
+    /// comes with an earlier answer (so a recorded command cannot be
+    /// replayed). Returns the frame to answer with.
+    #[inline(never)]
+    pub fn handle_remote_admin(&mut self, pkt: &MeshPacket) -> Option<Vec<u8, 256>> {
+        let payload = match pkt.payload {
+            PacketPayload::Decoded(ref d) if d.port == PortNum::Admin && pkt.to == self.node_id => d.payload.clone(),
+            _ => return None,
+        };
+        // Answers to requests the attached app made itself.
+        if pb::R::new(&payload).all(|(f, _)| matches!(f, 2 | 4 | 6 | 8 | 11 | 13 | 15 | 17 | 20 | 45 | 101)) {
+            return None;
+        }
+        let key = self.db.get(pkt.from).and_then(|n| n.public_key());
+        let trusted = pkt.pki_encrypted && key.map_or(false, |k| self.settings.admin_keys().any(|a| a == k));
+        let refuse = if !pkt.pki_encrypted {
+            ERR_NOT_AUTHORIZED
+        } else if !trusted {
+            ERR_KEY_UNAUTHORIZED
+        } else if !admin_is_request(&payload) && !self.session_ok(pb::find_bytes(&payload, 101)) {
+            ERR_BAD_SESSION
+        } else {
+            0
+        };
+        if refuse != 0 {
+            return self.create_data_packet(pkt.from, PortNum::Routing, &[0x18, refuse], pkt.id, false, pkt.channel);
+        }
+        let (mut resp, error) = self.handle_admin(&payload);
+        if resp.is_empty() {
+            return self.create_data_packet(pkt.from, PortNum::Routing, &[0x18, error], pkt.id, false, pkt.channel);
+        }
+        if let Some(k) = self.session_key() {
+            resp.bytes(101, &k);
+        }
+        // Encrypted or not at all: it may hold channel keys.
+        let mut d = pb::W::new();
+        d.varint(1, 6).bytes(2, &resp.0).fixed32(6, pkt.id).varint(9, 0);
+        if self.pkc_key_for(pkt.from, &d.0).is_none() {
+            return self.create_data_packet(pkt.from, PortNum::Routing, &[0x18, ERR_TOO_LARGE], pkt.id, false, 0);
+        }
+        let hops = self.settings.hop_limit;
+        self.create_packet_raw(pkt.from, 0, 0, hops, false, &d.0)
+    }
+
+    /// Current session key, renewed when older than 150 s.
+    fn session_key(&mut self) -> Option<[u8; 8]> {
+        if let Some((k, at)) = self.session {
+            if ms_since(self.now_ms, at) < 150_000 {
+                return Some(k);
+            }
+        }
+        let mut k = [0u8; 8];
+        (self.rng?)(&mut k);
+        self.session = Some((k, self.now_ms));
+        Some(k)
+    }
+
+    fn session_ok(&self, given: Option<&[u8]>) -> bool {
+        match (self.session, given) {
+            (Some((k, at)), Some(g)) => ms_since(self.now_ms, at) < 300_000 && g == k,
+            _ => false,
+        }
     }
 
     /// FromRadio { queueStatus } (field 11): QueueStatus { res(1)=0, free(2),
@@ -1746,35 +2320,40 @@ impl MeshtasticHandler {
         // channels, config, moduleConfig, the other nodes, config_complete.
         if config_id != NONCE_ONLY_DB {
             if let Some(my_info) = self.encode_privacy_myinfo() {
-                let _ = self.pending_responses.push_back(my_info);
+                self.pending_responses.push_back(my_info);
+            }
+            if let Some(ui) = from_radio(17, &self.settings.ui_config) {
+                self.pending_responses.push_back(ui);
             }
         }
         if let Some(node_info) = self.encode_privacy_nodeinfo() {
-            let _ = self.pending_responses.push_back(node_info);
+            self.pending_responses.push_back(node_info);
         }
         if config_id != NONCE_ONLY_DB {
             if let Some(metadata) = self.encode_device_metadata() {
-                let _ = self.pending_responses.push_back(metadata);
+                self.pending_responses.push_back(metadata);
+            }
+            if let Some(map) = from_radio(19, &settings::region_preset_map().0) {
+                self.pending_responses.push_back(map);
             }
 
             for i in 0..8u8 {
                 if let Some(channel_config) = self.encode_channel_config(i) {
-                    let _ = self.pending_responses.push_back(channel_config);
+                    self.pending_responses.push_back(channel_config);
                 }
             }
 
             // Config sections: device, position, power, network, display, lora,
-            // bluetooth, security
-            for section in 1..=8u8 {
+            // bluetooth, security, session key, device UI
+            for section in 1..=settings::CONFIG_SECTIONS as u8 {
                 if let Some(config) = self.encode_config_section(section) {
-                    let _ = self.pending_responses.push_back(config);
+                    self.pending_responses.push_back(config);
                 }
             }
 
-            // ModuleConfig sections: mqtt … paxcounter, all defaults
-            for section in 1..=13u8 {
+            for section in 1..=settings::MODULE_SECTIONS as u8 {
                 if let Some(module) = self.encode_module_config_section(section) {
-                    let _ = self.pending_responses.push_back(module);
+                    self.pending_responses.push_back(module);
                 }
             }
         }
@@ -1813,20 +2392,28 @@ impl MeshtasticHandler {
         my_info
             .varint(1, self.node_id as u64)
             .varint(8, 1)
-            .varint(11, 20300)
+            .varint(11, 30200)
+            .bytes(13, b"heltec-v4")
             .varint(15, self.db.len() as u64 + 1);
         from_radio(3, &my_info.0)
     }
 
     /// DeviceMetadata message body (also used for admin get_device_metadata).
-    fn encode_metadata_body(&self) -> Vec<u8, 64> {
+    fn encode_metadata_body(&self) -> Vec<u8, 128> {
         let mut meta = pb::W::new();
-        meta.bytes(1, b"2.6.4.igigi")
-            .varint(2, 23)
+        // Pages for things this board or firmware does not have: serial
+        // module, audio, ambient light, pax counter, Bluetooth PIN, WiFi and
+        // TAK. (Range test is offered, though stock 2.8 hides it.)
+        const EXCLUDED: u64 = 0x0002 | 0x0080 | 0x0400 | 0x1000 | 0x2000 | 0x4000 | 0x20000;
+        meta.bytes(1, PROTOCOL_VERSION.as_bytes())
+            .varint(2, 25)
+            .boolean(3, true)
             .boolean(5, true)
             .varint_nz(7, self.settings.role as u64)
             .varint(9, 110) // HELTEC_V4
-            .boolean(11, self.public_key.is_some());
+            .boolean(10, self.settings.module_on(settings::module::REMOTE_HARDWARE, 1))
+            .boolean(11, self.public_key.is_some())
+            .varint(12, EXCLUDED);
         Vec::from_slice(&meta.0).unwrap_or_default()
     }
 
@@ -1843,11 +2430,9 @@ impl MeshtasticHandler {
     }
 
     /// FromRadio { moduleConfig { <section> } } — ModuleConfig is FromRadio
-    /// field 9; sections mqtt=1 … paxcounter=13, all defaults.
+    /// field 9; sections mqtt=1 … mesh_beacon=17.
     fn encode_module_config_section(&self, section: u8) -> Option<Vec<u8, MAX_MESSAGE_SIZE>> {
-        let mut module = pb::W::new();
-        module.bytes(section as u32, &[]);
-        from_radio(9, &module.0)
+        from_radio(9, &self.settings.encode_module(section as usize).0)
     }
 
 
@@ -1926,6 +2511,11 @@ impl MeshtasticHandler {
 }
 
 
+/// Does this AdminMessage only ask for something?
+fn admin_is_request(payload: &[u8]) -> bool {
+    pb::R::new(payload).all(|(f, _)| matches!(f, 1 | 3 | 5 | 7 | 10 | 12 | 14 | 16 | 19 | 44 | 101))
+}
+
 fn format_node_id(node_id: u32) -> heapless::String<16> {
     let mut s = heapless::String::new();
     let _ = s.push('!');
@@ -1944,6 +2534,9 @@ pub enum ToRadioResponse {
     LoRaPacket(Vec<u8, 256>),
 
     FromRadio(Vec<u8, MAX_MESSAGE_SIZE>),
+
+    /// Treat as if it had just been received.
+    Inject(Vec<u8, 256>),
 }
 
 
@@ -2014,6 +2607,9 @@ pub struct ParsedToRadioPacket {
     /// The Data message exactly as the app encoded it.
     pub data_raw: Vec<u8, MAX_LORA_PAYLOAD>,
     pub hop_limit: u8,
+    /// The app wants public-key encryption, and with which key.
+    pub pki: bool,
+    pub public_key: Option<[u8; 32]>,
 }
 
 /// Parse ToRadio { packet: MeshPacket } per the real protobuf schema:
@@ -2022,17 +2618,7 @@ pub struct ParsedToRadioPacket {
 ///             hop_limit(9,varint) want_ack(10,varint)
 /// Data: portnum(1,varint) payload(2,len) want_response(3,varint) …
 pub fn parse_toradio_meshpacket(payload: &[u8]) -> Option<ParsedToRadioPacket> {
-    if payload.len() < 2 || payload[0] != 0x0A {
-        return None;
-    }
-    let (mp_len, consumed) = decode_varint(&payload[1..]);
-    let start = 1 + consumed;
-    let end = start.checked_add(mp_len as usize)?;
-    if end > payload.len() {
-        return None;
-    }
-    let mp = &payload[start..end];
-
+    let mp = pb::find_bytes(payload, 1)?;
     let mut pkt = ParsedToRadioPacket {
         from: 0,
         to: 0xFFFFFFFF,
@@ -2044,97 +2630,31 @@ pub fn parse_toradio_meshpacket(payload: &[u8]) -> Option<ParsedToRadioPacket> {
         want_response: false,
         data_raw: Vec::new(),
         hop_limit: 0,
+        pki: false,
+        public_key: None,
     };
-
-    let mut idx = 0;
-    while idx < mp.len() {
-        let tag = mp[idx];
-        idx += 1;
-        let field = tag >> 3;
-        let wire = tag & 0x07;
-        match wire {
-            0 => {
-                let (val, consumed) = decode_varint(&mp[idx..]);
-                idx += consumed;
-                match field {
-                    3 => pkt.channel = val as u8,
-                    9 => pkt.hop_limit = (val as u8).min(7),
-                    10 => pkt.want_ack = val != 0,
-                    _ => {}
-                }
-            }
-            5 => {
-                if idx + 4 > mp.len() {
-                    return None;
-                }
-                let val = u32::from_le_bytes([mp[idx], mp[idx + 1], mp[idx + 2], mp[idx + 3]]);
-                idx += 4;
-                match field {
-                    1 => pkt.from = val,
-                    2 => pkt.to = val,
-                    6 => pkt.id = val,
-                    _ => {}
-                }
-            }
-            2 => {
-                let (len, consumed) = decode_varint(&mp[idx..]);
-                idx += consumed;
-                let sub_end = idx.checked_add(len as usize)?;
-                if sub_end > mp.len() {
-                    return None;
-                }
-                if field == 4 {
-                    // Data submessage
-                    let data = &mp[idx..sub_end];
-                    pkt.data_raw.clear();
-                    let _ = pkt.data_raw.extend_from_slice(data);
-                    let mut d = 0;
-                    while d < data.len() {
-                        let dtag = data[d];
-                        d += 1;
-                        let dfield = dtag >> 3;
-                        let dwire = dtag & 0x07;
-                        match dwire {
-                            0 => {
-                                let (val, consumed) = decode_varint(&data[d..]);
-                                d += consumed;
-                                match dfield {
-                                    1 => pkt.port = PortNum::from(val as u32),
-                                    3 => pkt.want_response = val != 0,
-                                    _ => {}
-                                }
-                            }
-                            5 => {
-                                d += 4;
-                            }
-                            2 => {
-                                let (plen, consumed) = decode_varint(&data[d..]);
-                                d += consumed;
-                                let p_end = d.checked_add(plen as usize)?;
-                                if p_end > data.len() {
-                                    return None;
-                                }
-                                if dfield == 2 {
-                                    let _ = pkt.payload.extend_from_slice(&data[d..p_end]);
-                                }
-                                d = p_end;
-                            }
-                            1 => {
-                                d += 8;
-                            }
-                            _ => return None,
-                        }
-                    }
-                }
-                idx = sub_end;
-            }
-            1 => {
-                idx += 8;
-            }
-            _ => return None,
+    for (field, v) in pb::R::new(mp) {
+        match field {
+            1 => pkt.from = v.as_u32(),
+            2 => pkt.to = v.as_u32(),
+            3 => pkt.channel = v.as_u32() as u8,
+            4 => pkt.data_raw = Vec::from_slice(v.as_bytes()).ok()?,
+            6 => pkt.id = v.as_u32(),
+            9 => pkt.hop_limit = v.as_u32().min(7) as u8,
+            10 => pkt.want_ack = v.as_u32() != 0,
+            16 => pkt.public_key = <[u8; 32]>::try_from(v.as_bytes()).ok(),
+            17 => pkt.pki = v.as_u32() != 0,
+            _ => {}
         }
     }
-
+    for (field, v) in pb::R::new(&pkt.data_raw) {
+        match field {
+            1 => pkt.port = PortNum::from(v.as_u32()),
+            2 => pkt.payload = Vec::from_slice(v.as_bytes()).ok()?,
+            3 => pkt.want_response = v.as_u32() != 0,
+            _ => {}
+        }
+    }
     Some(pkt)
 }
 
@@ -2842,6 +3362,26 @@ mod node_list_tests {
     }
 
     #[test]
+    fn clock_does_not_jump_when_the_stamp_is_newer_than_the_tick() {
+        // The main loop reads the time once per pass; an app frame handled
+        // later in the same pass anchors the clock a few ms "ahead" of it.
+        let mut m = MeshtasticHandler::new(1);
+        m.tick(100_020);
+        m.set_time(1_800_000_000, true);
+        m.tick(100_000);
+        assert_eq!(m.epoch_now(), 1_800_000_000);
+        m.tick(101_020);
+        assert_eq!(m.epoch_now(), 1_800_000_001);
+        // Still right after weeks, across the counter's wrap.
+        let mut t = 101_020u32;
+        for _ in 0..60 * 24 {
+            t = t.wrapping_add(3_600_000);
+            m.tick(t);
+        }
+        assert_eq!(m.epoch_now(), 1_800_000_001 + 60 * 24 * 3600);
+    }
+
+    #[test]
     fn own_telemetry_and_position_are_served() {
         let mut ours = MeshtasticHandler::new(1);
         ours.metrics = OwnMetrics { battery_level: 101, voltage: 4.1, channel_utilization: 7.5, air_util_tx: 0.5, uptime_secs: 99 };
@@ -2858,8 +3398,21 @@ mod node_list_tests {
         admin(&mut ours, &m);
         assert!(ours.settings.fixed_position && ours.announce_position);
         ours.set_time(1_800_000_000, true);
+        assert!(ours.create_position_packet().is_none(), "not shared on this channel");
+        let share = |m: &mut MeshtasticHandler| {
+            let mut ms = pb::W::new();
+            ms.varint(1, 32);
+            let mut cs = pb::W::new();
+            cs.bytes(2, &[3; 32]).msg(7, &ms);
+            let mut ch = pb::W::new();
+            ch.msg(2, &cs).varint(3, 1);
+            m.settings.apply_set_channel(&ch.0);
+            m.sync_channels();
+        };
+        share(&mut ours);
         let air = ours.create_position_packet().unwrap();
         let mut rx = MeshtasticHandler::new(2);
+        share(&mut rx);
         let got = rx.process_lora_packet(&air, -80, 5.0).unwrap();
         match got.payload {
             PacketPayload::Decoded(ref d) => {
@@ -2869,5 +3422,459 @@ mod node_list_tests {
             }
             _ => panic!(),
         }
+    }
+
+    // ---- parity with stock 2.8.4 ----
+
+    fn test_rng(b: &mut [u8]) {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static N: AtomicU8 = AtomicU8::new(1);
+        for x in b.iter_mut() {
+            *x = N.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn pair() -> (MeshtasticHandler, MeshtasticHandler) {
+        let mut a = MeshtasticHandler::new(0xAAAA_0001);
+        let mut b = MeshtasticHandler::new(0xBBBB_0002);
+        for (h, k) in [(&mut a, 0x11), (&mut b, 0x22)] {
+            h.set_private_key([k; 32]);
+            h.rng = Some(test_rng);
+            h.tick(1_000);
+            h.set_time(1_800_000_000, true);
+        }
+        let ia = a.create_node_info_packet().unwrap();
+        let ib = b.create_node_info_packet().unwrap();
+        b.process_lora_packet(&ia, -80, 5.0).unwrap();
+        a.process_lora_packet(&ib, -80, 5.0).unwrap();
+        (a, b)
+    }
+
+    fn decoded(p: &MeshPacket) -> &DataPayload {
+        match p.payload {
+            PacketPayload::Decoded(ref d) => d,
+            _ => panic!("not decoded"),
+        }
+    }
+
+    /// `a` sends an AdminMessage to `b`; returns b's answer as a reads it.
+    fn remote(a: &mut MeshtasticHandler, b: &mut MeshtasticHandler, m: &pb::W) -> DataPayload {
+        let air = a.create_data_packet(b.node_id, PortNum::Admin, &m.0, 0, true, 0).unwrap();
+        let got = b.process_lora_packet(&air, -80, 5.0).unwrap();
+        let answer = b.handle_remote_admin(&got).expect("always answered");
+        decoded(&a.process_lora_packet(&answer, -80, 5.0).unwrap()).clone()
+    }
+
+    #[test]
+    fn remote_admin_needs_the_right_key_and_a_live_session() {
+        let (mut a, mut b) = pair();
+        let mut get = pb::W::new();
+        get.varint(5, 5); // LoRa config
+        let mut set = pb::W::new();
+        set.bytes(36, b"Remote|Set");
+
+        // Not an administrator: refused, nothing changes.
+        assert_eq!(&remote(&mut a, &mut b, &get).payload[..], &[0x18, ERR_KEY_UNAUTHORIZED]);
+        assert_eq!(&remote(&mut a, &mut b, &set).payload[..], &[0x18, ERR_KEY_UNAUTHORIZED]);
+
+        let mut sec = pb::W::new();
+        sec.bytes(3, &a.public_key.unwrap());
+        let mut cfg = pb::W::new();
+        cfg.msg(8, &sec);
+        let mut m = pb::W::new();
+        m.msg(34, &cfg);
+        admin(&mut b, &m);
+
+        // A change without a session key is refused.
+        assert_eq!(&remote(&mut a, &mut b, &set).payload[..], &[0x18, ERR_BAD_SESSION]);
+        let r = remote(&mut a, &mut b, &get);
+        assert_eq!(r.port, PortNum::Admin);
+        assert!(pb::find_bytes(&r.payload, 6).is_some());
+        let key = pb::find_bytes(&r.payload, 101).unwrap().to_vec();
+        let mut wrong = set.clone();
+        wrong.bytes(101, &[0; 8]);
+        assert_eq!(&remote(&mut a, &mut b, &wrong).payload[..], &[0x18, ERR_BAD_SESSION]);
+        let mut good = set.clone();
+        good.bytes(101, &key);
+        assert_eq!(&remote(&mut a, &mut b, &good).payload[..], &[0x18, 0]);
+        assert_eq!(b.settings.canned, b"Remote|Set");
+        // The key dies after five minutes.
+        b.tick(302_000);
+        assert_eq!(&remote(&mut a, &mut b, &good).payload[..], &[0x18, ERR_BAD_SESSION]);
+
+        // The same command on a shared channel instead of public keys.
+        let mut c = MeshtasticHandler::new(0xCCCC_0003);
+        let air = c.create_data_packet(b.node_id, PortNum::Admin, &get.0, 0, true, 0).unwrap();
+        let got = b.process_lora_packet(&air, -80, 5.0).unwrap();
+        assert!(!got.pki_encrypted);
+        let ans = b.handle_remote_admin(&got).unwrap();
+        assert_eq!(&decoded(&c.process_lora_packet(&ans, -80, 5.0).unwrap()).payload[..], &[0x18, ERR_NOT_AUTHORIZED]);
+    }
+
+    #[test]
+    fn a_managed_node_takes_no_changes_from_the_attached_app() {
+        let mut h = MeshtasticHandler::new(1);
+        let mut sec = pb::W::new();
+        sec.bytes(3, &[9; 32]).boolean(4, true);
+        let mut cfg = pb::W::new();
+        cfg.msg(8, &sec);
+        let mut m = pb::W::new();
+        m.msg(34, &cfg);
+        admin(&mut h, &m);
+        let mut m = pb::W::new();
+        m.bytes(36, b"nope");
+        admin(&mut h, &m);
+        assert_eq!(h.settings.canned, settings::DEFAULT_CANNED);
+    }
+
+    #[test]
+    fn the_whole_configuration_is_downloaded() {
+        let mut h = MeshtasticHandler::new(1);
+        let frames = want_config(&mut h, 7);
+        for i in 1..=10 {
+            assert!(frames.iter().filter_map(|f| pb::find_bytes(f, 5)).any(|c| pb::find_bytes(c, i).is_some()), "config {i}");
+        }
+        for i in 1..=17 {
+            assert!(frames.iter().filter_map(|f| pb::find_bytes(f, 9)).any(|c| pb::find_bytes(c, i).is_some()), "module {i}");
+        }
+        assert!(frames.iter().any(|f| pb::find_bytes(f, 19).is_some()), "region map");
+        let meta = frames.iter().find_map(|f| pb::find_bytes(f, 13)).unwrap();
+        assert_eq!(pb::find_bytes(meta, 1), Some(PROTOCOL_VERSION.as_bytes()));
+        assert_eq!(pb::find_num(meta, 11), None);
+    }
+
+    #[test]
+    fn routers_repeat_and_clients_stand_back() {
+        let (_, mut b) = pair();
+        let a = 0xAAAA_0001;
+        assert_eq!(b.on_overheard_relay(a, 0xFFFF_FFFF), Overheard::Cancel);
+        assert!(!b.relays_early(a, true));
+        b.settings.role = ROLE_ROUTER;
+        assert_eq!(b.on_overheard_relay(a, 0xFFFF_FFFF), Overheard::Keep);
+        assert!(b.relays_early(a, false));
+        assert!(!b.keeps_hops(1), "not a favourite router");
+        b.db.get_mut(a).unwrap().favorite = true;
+        assert!(!b.keeps_hops(1), "a client");
+        let mut u = pb::W(b.db.get(a).unwrap().user.to_vec());
+        u.varint(7, 2);
+        b.db.set_user(a, &u.0);
+        assert!(b.keeps_hops(1));
+        b.settings.role = ROLE_CLIENT_BASE;
+        assert_eq!(b.on_overheard_relay(a, 0xFFFF_FFFF), Overheard::Late);
+        assert_eq!(b.on_overheard_relay(5, 6), Overheard::Cancel);
+    }
+
+    #[test]
+    fn canned_message_goes_out_and_shows_in_the_app() {
+        let (mut a, mut b) = pair();
+        assert_eq!(a.settings.canned_list(), ["Hi", "Bye", "Yes", "No", "Ok"]);
+        let (air, copy) = a.create_canned_message("Hi").unwrap();
+        assert_eq!(&decoded(&b.process_lora_packet(&air, -80, 5.0).unwrap()).payload[..], b"Hi");
+        let mp = pb::find_bytes(&copy, 2).unwrap();
+        assert_eq!(pb::find_num(mp, 1), Some(0xAAAA_0001));
+        assert_eq!(pb::find_bytes(pb::find_bytes(mp, 4).unwrap(), 2), Some(&b"Hi"[..]));
+    }
+
+    #[test]
+    fn a_full_node_list_fits_in_flash() {
+        let mut h = MeshtasticHandler::new(1);
+        for i in 0..nodedb::MAX_NODES as u32 {
+            let mut u = pb::W::new();
+            u.bytes(1, b"!00000000").bytes(2, &[b'x'; 39]).bytes(3, b"abcd").bytes(4, &[1; 6]).varint(5, 110).varint(7, 2).bytes(8, &[7; 32]);
+            h.db.set_user(100 + i, &u.0);
+        }
+        assert_eq!(h.db.len(), nodedb::MAX_NODES);
+        let n = h.nodedb_blob().len();
+        assert!(n < 60 * 1024, "{n}");
+    }
+
+    /// Apps put the recipient's key (field 16) and "encrypt with it"
+    /// (field 17) into direct messages. Up to v1.6.1 those two-byte tags
+    /// were misread and such messages vanished.
+    #[test]
+    fn direct_message_with_the_recipients_key_attached() {
+        let (mut a, mut b) = pair();
+        let build = |to: u32, key: &[u8]| {
+            let mut d = pb::W::new();
+            d.varint(1, 1).bytes(2, b"for you");
+            let mut mp = pb::W::new();
+            mp.fixed32(2, to).msg(4, &d).fixed32(6, 0x1234_5678).boolean(10, true).bytes(16, key).boolean(17, true);
+            let mut tr = pb::W::new();
+            tr.msg(1, &mp);
+            let mut f = MeshtasticFrame::new();
+            f.payload.extend_from_slice(&tr.0).unwrap();
+            f
+        };
+        let key = b.public_key.unwrap();
+        for forgotten in [false, true] {
+            if forgotten {
+                a.db.clear();
+            }
+            let Some(ToRadioResponse::LoRaPacket(air)) = a.process_toradio(&build(b.node_id, &key)) else { panic!("dropped") };
+            let got = b.process_lora_packet(&air, -80, 5.0).unwrap();
+            assert!(got.pki_encrypted);
+            assert_eq!((got.id, got.want_ack), (0x1234_5678, true));
+            assert_eq!(&decoded(&got).payload[..], b"for you");
+        }
+        // No key at all: refused, not sent for everyone to read.
+        while a.poll_pending_response().is_some() {}
+        assert!(a.process_toradio(&build(0x7777_7777, &[])).is_none());
+        assert!(a.has_pending_responses());
+    }
+
+    #[test]
+    fn relay_modes() {
+        let (mut a, mut b) = pair();
+        let air = a.create_text_message(0xFFFF_FFFF, "x").unwrap();
+        let text = b.process_lora_packet(&air, -80, 5.0).unwrap();
+        let mut noise = text.clone();
+        noise.payload = PacketPayload::Encrypted(Vec::new());
+        let mut stranger = text.clone();
+        stranger.from = 99;
+        let mut odd = text.clone();
+        if let PacketPayload::Decoded(ref mut d) = odd.payload {
+            d.port_num = 256;
+        }
+        for (mode, want) in [(0, [true, true, true, true]), (2, [true, false, true, true]), (3, [true, false, false, true]), (4, [false; 4]), (5, [true, true, true, false])] {
+            b.settings.rebroadcast_mode = mode;
+            let got = [&text, &noise, &stranger, &odd].map(|p| b.relay_mode_allows(p));
+            assert_eq!(got, want, "mode {mode}");
+        }
+    }
+
+    fn enable(h: &mut MeshtasticHandler, section: usize, body: &pb::W) {
+        let mut c = pb::W::new();
+        c.msg(section as u32, body);
+        let mut m = pb::W::new();
+        m.msg(35, &c);
+        admin(h, &m);
+    }
+
+    fn private_channel(h: &mut MeshtasticHandler, name: &str) {
+        let mut cs = pb::W::new();
+        cs.bytes(2, &[0x42; 32]).bytes(3, name.as_bytes()).boolean(5, true).boolean(6, true);
+        let mut ch = pb::W::new();
+        ch.msg(2, &cs).varint(3, 1);
+        let mut m = pb::W::new();
+        m.msg(33, &ch);
+        admin(h, &m);
+    }
+
+    #[test]
+    fn mqtt_through_the_phone_goes_up_and_comes_down() {
+        let (mut a, mut b) = pair();
+        for h in [&mut a, &mut b] {
+            private_channel(h, "club");
+            for sealed in [true, false] {
+                let mut q = pb::W::new();
+                q.boolean(1, true).bytes(2, b"broker.local").boolean(5, sealed).bytes(8, b"msh/US").boolean(9, true);
+                enable(h, settings::module::MQTT, &q);
+            }
+        }
+        let air = a.create_text_message(0xFFFF_FFFF, "over the net").unwrap();
+        let up = a.mqtt_uplink(&air).expect("uplinked");
+        let msg = pb::find_bytes(&up, 14).unwrap().to_vec();
+        assert_eq!(pb::find_bytes(&msg, 1), Some(&b"msh/US/2/e/club/!aaaa0001"[..]));
+        // The other phone hands it to its board, which treats it as heard.
+        let mut tr = pb::W::new();
+        tr.bytes(6, &msg);
+        let mut f = MeshtasticFrame::new();
+        f.payload.extend_from_slice(&tr.0).unwrap();
+        let Some(ToRadioResponse::Inject(raw)) = b.process_toradio(&f) else { panic!("not accepted") };
+        let got = b.process_lora_packet(&raw, 0, 0.0).unwrap();
+        assert!(got.via_mqtt);
+        assert_eq!(&decoded(&got).payload[..], b"over the net");
+        // It is not sent back up, and our own echo is dropped.
+        assert!(b.mqtt_uplink(&raw).is_none());
+        assert!(a.process_toradio(&f).is_none());
+        // Off means off.
+        enable(&mut b, settings::module::MQTT, &pb::W::new());
+        assert!(b.process_toradio(&f).is_none());
+        assert!(b.mqtt_uplink(&air).is_none());
+    }
+
+    struct Pins {
+        level: [bool; 49],
+        writes: usize,
+    }
+    impl Default for Pins {
+        fn default() -> Self {
+            Pins { level: [false; 49], writes: 0 }
+        }
+    }
+    impl modules::Gpio for Pins {
+        fn input(&mut self, _: u8, _: bool) {}
+        fn output(&mut self, pin: u8, high: bool) {
+            self.level[pin as usize] = high;
+            self.writes += 1;
+        }
+        fn read(&mut self, pin: u8) -> bool {
+            self.level[pin as usize]
+        }
+    }
+
+    fn airs(out: alloc::vec::Vec<modules::Out>) -> alloc::vec::Vec<Vec<u8, 256>> {
+        out.into_iter().filter_map(|o| if let modules::Out::Air(f, _) = o { Some(f) } else { None }).collect()
+    }
+
+    #[test]
+    fn store_and_forward_replays_what_a_node_missed() {
+        let (mut a, mut b) = pair();
+        let mut c = MeshtasticHandler::new(0xCCCC_0003);
+        for h in [&mut a, &mut b, &mut c] {
+            private_channel(h, "club");
+        }
+        let mut s = pb::W::new();
+        s.boolean(1, true).boolean(6, true);
+        enable(&mut b, settings::module::STORE_FORWARD, &s);
+        let (mut m, mut pins) = (modules::Modules::new(), Pins::default());
+        let mut ids = alloc::vec::Vec::new();
+        for t in ["one", "two"] {
+            let air = c.create_text_message(0xFFFF_FFFF, t).unwrap();
+            let p = b.process_lora_packet(&air, -80, 5.0).unwrap();
+            ids.push(p.id);
+            m.on_packet(&mut b, &p, 2_000, &mut pins);
+        }
+        assert_eq!(m.stored_messages(), 2);
+        // CLIENT_HISTORY from a node that came back into range.
+        let mut req = pb::W::new();
+        req.varint(1, 65);
+        let air = a.create_data_packet(b.node_id, PortNum::StoreForward, &req.0, 0, false, 0).unwrap();
+        let p = b.process_lora_packet(&air, -80, 5.0).unwrap();
+        let head = airs(m.on_packet(&mut b, &p, 3_000, &mut pins));
+        let h = a.process_lora_packet(&head[0], -80, 5.0).unwrap();
+        let hist = pb::find_bytes(&decoded(&h).payload, 3).unwrap();
+        assert_eq!(pb::find_num(hist, 1), Some(2));
+        let mut got = alloc::vec::Vec::new();
+        for t in (4..40).map(|s| s * 1_000) {
+            b.tick(t);
+            for f in airs(m.tick(&mut b, t, 0.0, &mut pins)) {
+                let p = a.process_lora_packet(&f, -80, 5.0).unwrap();
+                assert_eq!(p.from, 0xCCCC_0003, "under its author's name");
+                got.push(pb::find_bytes(&decoded(&p).payload, 5).unwrap().to_vec());
+            }
+        }
+        assert_eq!(got, [b"one".to_vec(), b"two".to_vec()]);
+        // Asking again brings nothing twice.
+        let p = b.process_lora_packet(&air, -80, 5.0).unwrap();
+        let head = airs(m.on_packet(&mut b, &p, 50_000, &mut pins));
+        let h = a.process_lora_packet(&head[0], -80, 5.0).unwrap();
+        assert_eq!(pb::find_num(pb::find_bytes(&decoded(&h).payload, 3).unwrap(), 1), None);
+    }
+
+    #[test]
+    fn pins_the_board_needs_are_never_touched() {
+        let (mut a, mut b) = pair();
+        for h in [&mut a, &mut b] {
+            private_channel(h, "gpio");
+        }
+        let mut hw = pb::W::new();
+        hw.boolean(1, true).boolean(2, true);
+        enable(&mut b, settings::module::REMOTE_HARDWARE, &hw);
+        let (mut m, mut pins) = (modules::Modules::new(), Pins::default());
+        // Write every pin high.
+        let mut w = pb::W::new();
+        w.varint(1, 1).varint(2, u64::MAX).varint(3, u64::MAX);
+        let mut d = pb::W::new();
+        d.varint(1, 2).bytes(2, &w.0).varint(9, 0);
+        // Port 2 to a node with a known key would go PKC: broadcast instead.
+        let air = a.create_packet_raw(0xFFFF_FFFF, 0, 0, 3, false, &d.0).unwrap();
+        let p = b.process_lora_packet(&air, -80, 5.0).unwrap();
+        m.on_packet(&mut b, &p, 2_000, &mut pins);
+        for i in 0..49u32 {
+            assert_eq!(pins.level[i as usize], modules::pin_free(i), "pin {i}");
+        }
+        // The same command on the public channel is ignored.
+        let mut open = MeshtasticHandler::new(7);
+        enable(&mut open, settings::module::REMOTE_HARDWARE, &hw);
+        let air = MeshtasticHandler::new(8).create_packet_raw(0xFFFF_FFFF, 0, 0, 3, false, &d.0).unwrap();
+        let p = open.process_lora_packet(&air, -80, 5.0).unwrap();
+        let mut pins = Pins::default();
+        modules::Modules::new().on_packet(&mut open, &p, 2_000, &mut pins);
+        assert_eq!(pins.writes, 0);
+    }
+
+    #[test]
+    fn range_test_alerts_and_sensor() {
+        let (mut a, mut b) = pair();
+        let mut rt = pb::W::new();
+        rt.boolean(1, true).varint(2, 30);
+        enable(&mut b, settings::module::RANGE_TEST, &rt);
+        let mut en = pb::W::new();
+        en.boolean(1, true).varint(2, 500).varint(3, 47).boolean(4, true).boolean(5, true);
+        enable(&mut b, settings::module::EXT_NOTIFICATION, &en);
+        let mut ds = pb::W::new();
+        ds.boolean(1, true).varint(2, 45).bytes(5, b"Door").varint(6, 48).varint(7, 3);
+        enable(&mut b, settings::module::DETECTION_SENSOR, &ds);
+        let (mut m, mut pins) = (modules::Modules::new(), Pins::default());
+        let (mut seq, mut door) = (0, 0);
+        for t in (1..1000u32).map(|x| x * 100) {
+            pins.level[48] = t > 20_000;
+            for f in airs(m.tick(&mut b, t, 0.0, &mut pins)) {
+                let p = a.process_lora_packet(&f, -80, 5.0).unwrap();
+                let d = decoded(&p);
+                match d.port_num {
+                    66 => {
+                        assert_eq!(p.hop_limit, 0);
+                        seq += 1;
+                    }
+                    10 => {
+                        assert_eq!(&d.payload[..], b"Door detected");
+                        door += 1;
+                    }
+                    p => panic!("unexpected port {p}"),
+                }
+            }
+        }
+        assert_eq!((seq, door), (4, 1));
+        // A message pulses the pin for half a second.
+        let air = a.create_text_message(0xFFFF_FFFF, "ding").unwrap();
+        let p = b.process_lora_packet(&air, -80, 5.0).unwrap();
+        m.on_packet(&mut b, &p, 100_000, &mut pins);
+        assert!(pins.level[47]);
+        m.tick(&mut b, 100_600, 0.0, &mut pins);
+        assert!(!pins.level[47]);
+    }
+
+    #[test]
+    fn repeated_positions_and_floods_are_not_relayed() {
+        let (mut a, mut b) = pair();
+        let mut m = modules::Modules::new();
+        let mut pos = pb::W::new();
+        pos.fixed32(1, 400_000_000).fixed32(2, 100_000_000);
+        let air = a.create_data_packet(0xFFFF_FFFF, PortNum::Position, &pos.0, 0, false, 0).unwrap();
+        let p = b.process_lora_packet(&air, -80, 5.0).unwrap();
+        assert!(m.worth_relaying(&b, &p, 1_000));
+        assert!(!m.worth_relaying(&b, &p, 60_000));
+        assert!(m.worth_relaying(&b, &p, 7 * 3_600_000));
+        let mut t = pb::W::new();
+        t.varint(8, 60).varint(9, 2);
+        enable(&mut b, settings::module::TRAFFIC, &t);
+        let air = a.create_text_message(0xFFFF_FFFF, "spam").unwrap();
+        let p = b.process_lora_packet(&air, -80, 5.0).unwrap();
+        let mut m = modules::Modules::new();
+        let got: alloc::vec::Vec<bool> = (0..4).map(|i| m.worth_relaying(&b, &p, i * 100)).collect();
+        assert_eq!(got, [true, true, false, false]);
+        assert!(m.worth_relaying(&b, &p, 61_000));
+    }
+
+    #[test]
+    fn phone_position_follows_the_channel_setting() {
+        let mut h = MeshtasticHandler::new(1);
+        let mut pos = pb::W::new();
+        pos.fixed32(1, 407_128_000).fixed32(2, 100_000_000);
+        let f = to_radio(0xFFFF_FFFF, 3, &pos.0, 5, false);
+        assert!(h.process_toradio(&f).is_none(), "sharing is off by default");
+        private_channel(&mut h, "club");
+        let mut ms = pb::W::new();
+        ms.varint(1, 13);
+        h.settings.channels[0].settings.extend_from_slice(&{ let mut w = pb::W::new(); w.msg(7, &ms); w.0 });
+        let Some(ToRadioResponse::LoRaPacket(air)) = h.process_toradio(&f) else { panic!() };
+        let mut rx = MeshtasticHandler::new(2);
+        private_channel(&mut rx, "club");
+        let got = rx.process_lora_packet(&air, -80, 5.0).unwrap();
+        let lat = pb::find_num(&decoded(&got).payload, 1).unwrap() as i64;
+        assert!(lat != 407_128_000 && (lat - 407_128_000).abs() < 1 << 18);
+        assert_eq!(pb::find_num(&decoded(&got).payload, 23), Some(13));
     }
 }

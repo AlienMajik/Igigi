@@ -48,6 +48,16 @@ pub fn rebroadcast_delay_ms(snr: f32, slot_ms: u32, random: u32) -> u32 {
     2 * CW_MAX as u32 * slot_ms + (random % window) * slot_ms
 }
 
+/// The routers' window: ahead of every client.
+pub fn router_delay_ms(snr: f32, slot_ms: u32, random: u32) -> u32 {
+    (random % (2 * cw_size(snr))) * slot_ms
+}
+
+/// After every router and client that might repeat the same packet.
+pub fn late_delay_ms(slot_ms: u32) -> u32 {
+    (2 * CW_MAX as u32 + (1 << CW_MAX)) * slot_ms
+}
+
 /// How long to wait for an acknowledgement before sending again. Stock
 /// `getRetransmissionMsec` at low channel utilisation.
 pub fn retransmit_ms(packet_airtime_ms: u32, slot_ms: u32) -> u32 {

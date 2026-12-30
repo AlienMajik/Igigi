@@ -615,3 +615,50 @@ fn auto_advert_is_cancelled_and_stays_local() {
     }
     assert_eq!(autos, 0);
 }
+
+/// Both nodes know each other; A holds a route through a repeater that is
+/// not there any more.
+fn sim_with_stale_route() -> (Sim, usize) {
+    let mut s = Sim::new();
+    s.exchange_adverts();
+    let bkey = s.b.ident.pub_key;
+    let idx = s.a.contacts.iter().position(|c| c.pub_key == bkey).unwrap();
+    s.a.contacts[idx].out_path_len = 2;
+    s.a.contacts[idx].out_path[..2].copy_from_slice(&[0x29, 0x8c]);
+    all_frames(&mut s.a);
+    all_frames(&mut s.b);
+    (s, idx)
+}
+
+#[test]
+fn first_message_survives_a_stale_route() {
+    let (mut s, idx) = sim_with_stale_route();
+    let (rc, ack, timeout) = s.a.send_message(idx, 1_800_000_100, 0, b"hello after the walk");
+    assert_eq!(rc, MSG_SEND_SENT_DIRECT);
+    // The app must still be waiting when the second copy is answered.
+    let direct_only = s.a.direct_timeout(s.a.est_airtime(60), 2);
+    assert!(timeout > direct_only, "{timeout} vs {direct_only}");
+    s.run(timeout);
+    let ok = drain(&mut s.a, PUSH_CODE_SEND_CONFIRMED);
+    assert_eq!(ok.len(), 1, "confirmed exactly once");
+    assert_eq!(ok[0][1..5], ack.to_le_bytes());
+    assert_eq!(s.a.stats.route_fallbacks, 1);
+    assert_eq!(s.b.offline_queue_len(), 1, "delivered once");
+    // The answer brought the real route: the next message goes straight.
+    assert_eq!(s.a.contacts[idx].out_path_len & 63, 0);
+    let (rc, _, t) = s.a.send_message(idx, 1_800_000_200, 0, b"second");
+    assert_eq!(rc, MSG_SEND_SENT_DIRECT);
+    s.run(t);
+    assert_eq!(drain(&mut s.a, PUSH_CODE_SEND_CONFIRMED).len(), 1);
+    assert_eq!(s.a.stats.route_fallbacks, 1, "no flood when the route works");
+}
+
+#[test]
+fn a_newer_attempt_replaces_the_waiting_flood() {
+    let (mut s, idx) = sim_with_stale_route();
+    s.a.send_message(idx, 1_800_000_100, 0, b"x");
+    s.run(200);
+    let (_, _, t) = s.a.send_message(idx, 1_800_000_100, 1, b"x");
+    s.run(t + 5_000);
+    assert_eq!(s.a.stats.route_fallbacks, 1);
+}

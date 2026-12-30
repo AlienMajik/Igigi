@@ -67,6 +67,7 @@ bytes), run `probe.py` after RNS exits and read the `TX:` counter from `AT+STATU
 
 ## v1.3.0 additions
 
+- `boot_gif.sh` — renders the boot animation into `docs/boot.gif` from the firmware's drawing code.
 - `apptest.sh` — the regression test. Drives the board with the Meshtastic CLI, the
   MeshCore Python library and a real Reticulum instance in sequence with no reset and
   checks the radio follows. Creates `testenv/` on first run. Expect `ALL PASS`.

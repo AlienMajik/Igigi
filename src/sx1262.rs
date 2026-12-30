@@ -191,6 +191,8 @@ pub struct Sx1262<SPI, NSS, RESET, BUSY, DIO1, CTX = NoFemCtx> {
     pub last_snr_q4: i8,
     /// Receive with the front-end LNA bypassed (V4.3 KCT8103L: CTX HIGH in RX).
     pub lna_bypass: bool,
+    /// Receiver at full sensitivity (2 mA more) rather than power saving.
+    pub rx_boost: bool,
 }
 
 /// SX126x bandwidth code -> Hz.
@@ -284,6 +286,7 @@ where
             image_cal: (0xE1, 0xE9),
             last_snr_q4: 0,
             lna_bypass: false,
+            rx_boost: true,
         }
     }
 
@@ -560,7 +563,7 @@ where
         ])?;
 
 
-        self.write_register(register::RX_GAIN, 0x96)?;
+        self.write_register(register::RX_GAIN, if self.rx_boost { 0x96 } else { 0x94 })?;
         self.apply_rx_patch()?;
 
         self.config = config.clone();
@@ -612,7 +615,7 @@ where
         FreeRtos::delay_ms(50);
         self.wait_busy_extended()?;
         self.write_command(&[opcode::SET_DIO2_AS_RF_SWITCH_CTRL, 0x01])?;
-        self.write_register(register::RX_GAIN, 0x96)?;
+        self.write_register(register::RX_GAIN, if self.rx_boost { 0x96 } else { 0x94 })?;
         self.apply_rx_patch()?;
         self.start_rx(0)
     }
@@ -783,6 +786,13 @@ where
         Ok(())
     }
 
+
+    /// (RSSI dBm, SNR in quarter dB) of the last frame, good or broken.
+    pub fn packet_signal(&mut self) -> Result<(i16, i8), RadioError> {
+        let mut st = [0u8; 5];
+        self.transfer(&[opcode::GET_PACKET_STATUS, 0, 0, 0, 0], &mut st)?;
+        Ok((-(st[2] as i16 / 2), st[3] as i8))
+    }
 
     pub fn read_packet(&mut self) -> Result<(heapless::Vec<u8, 256>, i16, i8), RadioError> {
 

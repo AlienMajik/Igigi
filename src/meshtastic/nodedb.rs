@@ -9,7 +9,8 @@ use alloc::vec::Vec;
 
 use super::pb::{self, W};
 
-pub const MAX_NODES: usize = 120;
+/// As stock firmware keeps on boards with extra memory.
+pub const MAX_NODES: usize = 250;
 pub const HOPS_UNKNOWN: u8 = 0xFF;
 const MAX_USER: usize = 160;
 const MAX_POSITION: usize = 96;
@@ -31,6 +32,9 @@ pub struct Node {
     pub via_mqtt: bool,
     pub favorite: bool,
     pub ignored: bool,
+    pub muted: bool,
+    /// The user compared this node's key in person.
+    pub verified: bool,
     /// `User` protobuf exactly as the node announced it.
     pub user: Vec<u8>,
     /// `Position` protobuf as last received.
@@ -231,7 +235,7 @@ impl NodeDb {
             w.varint(9, node.hops_away as u64);
         }
         w.boolean(10, node.favorite);
-        w.boolean(11, node.ignored);
+        w.boolean(11, node.ignored).boolean(12, node.verified).boolean(13, node.muted);
         w
     }
 
@@ -251,7 +255,7 @@ impl NodeDb {
             out.extend_from_slice(&n.rssi.to_le_bytes());
             out.push(n.hops_away);
             out.push(n.channel);
-            out.push(n.via_mqtt as u8 | (n.favorite as u8) << 1 | (n.ignored as u8) << 2);
+            out.push(n.via_mqtt as u8 | (n.favorite as u8) << 1 | (n.ignored as u8) << 2 | (n.muted as u8) << 3 | (n.verified as u8) << 4);
             out.push(n.user.len() as u8);
             out.push(n.position.len() as u8);
             out.push(n.metrics.len() as u8);
@@ -288,6 +292,8 @@ impl NodeDb {
                 via_mqtt: h[13] & 1 != 0,
                 favorite: h[13] & 2 != 0,
                 ignored: h[13] & 4 != 0,
+                muted: h[13] & 8 != 0,
+                verified: h[13] & 16 != 0,
                 user: body[..ul].to_vec(),
                 position: body[ul..ul + pl].to_vec(),
                 metrics: body[ul + pl..].to_vec(),

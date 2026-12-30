@@ -113,7 +113,7 @@ fn data(mode: Mode) -> UiData<'static> {
         uptime_s: 93_784,
         heap_free_kb: 212,
         ble_clients: 1,
-        version: "Igigi v1.6.1",
+        version: "Igigi v1.7.0",
     }
 }
 
@@ -182,7 +182,7 @@ fn ui_menu_selects_each_mode() {
     let mut ui = Ui::new();
     ui.wake(1000);
     ui.on_button(ButtonEvent::Long, Mode::Meshtastic, 1000);
-    for _ in 0..5 {
+    for _ in 0..6 {
         ui.on_button(ButtonEvent::Short, Mode::Meshtastic, 1100);
     }
     let mut d = Display::new(NullI2c);
@@ -191,7 +191,7 @@ fn ui_menu_selects_each_mode() {
     ui.on_button(ButtonEvent::Short, Mode::Meshtastic, 1150);
     ui.render(&mut d, &data(Mode::Meshtastic), 1150);
     dump(&d, "menu-back");
-    for _ in 0..6 {
+    for _ in 0..7 {
         ui.on_button(ButtonEvent::Short, Mode::Meshtastic, 1200);
     }
     assert_eq!(ui.on_button(ButtonEvent::Long, Mode::Meshtastic, 1300), UiAction::PowerOff);
@@ -228,6 +228,30 @@ fn ui_menu_selects_each_mode() {
             }
         }
     }
+}
+
+#[test]
+fn quick_message_is_picked_from_the_list() {
+    let mut ui = Ui::new();
+    ui.wake(1000);
+    ui.on_button(ButtonEvent::Long, Mode::Meshtastic, 1000);
+    for _ in 0..4 {
+        ui.on_button(ButtonEvent::Short, Mode::Meshtastic, 1100);
+    }
+    assert_eq!(ui.on_button(ButtonEvent::Long, Mode::Meshtastic, 1200), UiAction::QuickMessages);
+    ui.open_messages(&["Hi", "Bye"], 1200);
+    ui.on_button(ButtonEvent::Short, Mode::Meshtastic, 1300);
+    let mut d = Display::new(NullI2c);
+    ui.render(&mut d, &data(Mode::Meshtastic), 1300);
+    dump(&d, "quick-message");
+    assert_eq!(ui.on_button(ButtonEvent::Long, Mode::Meshtastic, 1400), UiAction::SendMessage(1));
+    // "Back" sends nothing, and neither does walking away.
+    ui.open_messages(&["Hi"], 2000);
+    ui.on_button(ButtonEvent::Short, Mode::Meshtastic, 2100);
+    assert_eq!(ui.on_button(ButtonEvent::Long, Mode::Meshtastic, 2200), UiAction::None);
+    ui.open_messages(&["Hi"], 3000);
+    ui.tick(0, 20_000);
+    assert_eq!(ui.on_button(ButtonEvent::Short, Mode::Meshtastic, 20_100), UiAction::None);
 }
 
 #[test]

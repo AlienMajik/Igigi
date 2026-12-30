@@ -1,6 +1,41 @@
 # Igigi (formerly LunarCore) — Working State & TODO
 
-Snapshot: 2026-12-28. Firmware **v1.6.1**, runs on Heltec WiFi LoRa 32 **V4**.
+Snapshot: 2026-12-29. Firmware **v1.7.0**, runs on Heltec WiFi LoRa 32 **V4**.
+
+## v1.7.0 — Meshtastic 2.8.4 settings and modules, lost messages (2026-12-29)
+
+Causes found for "cannot send to the other board":
+
+- **Transmit was off** on board 5651 (102 of 102 sends blocked). How it got
+  switched off is unknown; an app writing the LoRa section without field 9
+  would do it. Now shown on the screen, as a client notification and as
+  NO_INTERFACE.
+- **`parse_toradio_meshpacket` read one-byte tags.** Fields 16 (public_key)
+  and 17 (pki_encrypted) have two-byte tags, so a DM with the recipient's key
+  attached was misparsed and usually dropped with no answer. It now uses
+  `pb::R`. A DM asked to be public-key encrypted is never sent on the shared
+  channel key instead: NAK 35.
+- **MeshCore first message**: a stored route that no longer works got one try
+  on that route. `FloodFallback` floods a copy (same ACK, other hash) when the
+  route stays silent, and the app is given the longer timeout.
+- Lost ACKs of DMs are repeated when the sender retries (`mt_acked`).
+- Clock jumped 49.7 days when a timestamp was a few ms newer than the loop's
+  `now` (`ms_since`).
+
+Settings: `Settings::config` / `modules` hold every section as the app wrote it
+(minus the typed fields), saved as `mt_ext` in the `mtnodes` partition; `mt_cfg`
+is unchanged, so going back to v1.6.1 keeps the basics. Modules are in
+`meshtastic/modules.rs`; pins are limited to `FREE_PINS`. README lists what is
+acted on and what is only stored. The private key is accepted but never sent
+to an app. Position follows the channel's precision setting (0 = not sent).
+
+Verified on two V4.2 boards: DMs 4 of 4; MeshCore first message over a dead
+route delivered every time in both directions (about 4 s, one 6-hop case 8 s);
+remote admin (refused without key, read, write); telemetry request; range test;
+transmit-off warning; settings round trip through the Python client;
+`tools/apptest.sh` ALL PASS on both. Host tests 186 + 7 + 5 + 10.
+Not verified on the air: store & forward, neighbour info, MQTT proxy, pin
+modules, beacon, router roles, EU_866 / EU_N_868; the new screens; phone apps.
 
 ## v1.6.1 — MeshCore contacts and adverts (2026-12-28)
 

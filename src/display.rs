@@ -224,6 +224,7 @@ pub struct Display<I2C> {
     power_on: bool,
 
     inverted: bool,
+    flipped: bool,
 
     contrast: u8,
 }
@@ -250,6 +251,7 @@ where
             framebuffer: [0u8; FRAMEBUFFER_SIZE],
             power_on: false,
             inverted: false,
+            flipped: false,
             contrast: 0x7F,
         }
     }
@@ -482,6 +484,25 @@ where
         }
     }
 
+
+    /// Upside down for a board mounted the other way; dark on light.
+    pub fn set_orientation(&mut self, flip: bool, inverted: bool) -> Result<(), DisplayError> {
+        if flip != self.flipped {
+            self.flipped = flip;
+            let (seg, com) = if flip {
+                (CMD_SEG_REMAP, CMD_COM_SCAN_INC)
+            } else {
+                (CMD_SEG_REMAP | 0x01, CMD_COM_SCAN_DEC)
+            };
+            self.write_commands(&[seg, com])?;
+            // The new column order applies to data written from now on.
+            self.flush()?;
+        }
+        if inverted != self.inverted {
+            self.invert(inverted)?;
+        }
+        Ok(())
+    }
 
     pub fn is_on(&self) -> bool {
         self.power_on

@@ -1,7 +1,7 @@
 {
   "_comment": "Upstream releases Igigi was last checked against. Update with tools/upstream_check.py --accept after re-running tools/apptest.sh.",
   "meshcore":   {"repo": "meshcore-dev/MeshCore",     "tag_prefix": "companion-v", "verified": "1.19.0", "note": "companion protocol ported from examples/companion_radio/MyMesh.cpp (FIRMWARE_VER_CODE 14)"},
-  "meshtastic": {"repo": "meshtastic/firmware",       "tag_prefix": "v",           "verified": "2.8.3",  "note": "phone API + on-air header; Igigi reports itself as 2.6.4.igigi"},
+  "meshtastic": {"repo": "meshtastic/firmware",       "tag_prefix": "v",           "verified": "2.8.4",  "note": "phone API, modules and on-air rules; Igigi reports itself as 2.8.4.igigi"},
   "rnode":      {"repo": "markqvist/RNode_Firmware",  "tag_prefix": "",            "verified": "1.86",   "note": "KISS command set; Igigi reports 1.55 (RNS needs >= 1.52)"},
   "reticulum":  {"repo": "markqvist/Reticulum",       "tag_prefix": "",            "verified": "1.6.2",  "note": "host side; exercised with tools/rnsannounce.py"}
 }

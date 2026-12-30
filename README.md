@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/boot.gif" width="512" alt="Igigi boot animation: the name, then a small dog trots up to a pyramid">
+</p>
+
 # Igigi
 
 One firmware, three mesh networks: **Meshtastic**, **MeshCore** and
@@ -6,12 +10,14 @@ the board notices which one it is and switches to that network by itself.
 
 - Works with the normal Meshtastic, MeshCore and Reticulum apps, over USB or Bluetooth
 - Remembers the last network and keeps running it with no app attached
+- Meshtastic 2.8 settings and modules: store & forward, range test, neighbour info,
+  remote administration, MQTT through the phone and [more](#meshtastic-features)
 - Battery percentage on every page, power off from the menu, LED dark when idle
 
 **It runs one network at a time.** It does not bridge them, and while it is on
 one network it does not hear the other two.
 
-[Install](#install) · [First start](#first-start) · [Connect an app](#connect-an-app) ·
+[Build the same board](#build-the-same-board) · [Install](#install) · [First start](#first-start) · [Connect an app](#connect-an-app) ·
 [Screen and button](#screen-and-button) · [Updating](#updating) ·
 [Problems](#troubleshooting) · [Limits](#what-is-tested-and-what-is-not) ·
 [Build](#build-from-source)
@@ -27,6 +33,42 @@ one network it does not hear the other two.
 - **Installing erases the firmware and settings already on the board**, including a
   Meshtastic or MeshCore identity. Export what you want to keep from its app first.
 - You need a USB-C cable that carries data, not a charge-only one.
+
+## Build the same board
+
+This is how the boards Igigi is developed on were put together. You need no soldering
+iron if your battery already has the right plug.
+
+**Parts**
+
+| Part | What to get |
+|---|---|
+| Board | Heltec WiFi LoRa 32 **V4**, the 863-928 MHz version. The development boards are V4.2; the version is printed on the board |
+| LoRa antenna | made for your region's band (902-928 MHz in the US, 863-870 MHz in Europe), with a plug that fits the board's LoRa socket |
+| Battery (optional) | one 3.7 V lithium cell **with a protection circuit** and a plug that fits the battery socket on the back |
+| Cable | USB-C, able to carry data |
+
+**Steps**
+
+1. **Antenna first.** With the board unpowered, press the antenna plug straight onto the
+   socket marked for LoRa, not the one for WiFi/Bluetooth. It clicks. Never power the
+   board without it.
+2. **Check the battery's polarity.** Hold its plug next to the socket and compare red and
+   black with the `+` and `-` marks on the board. Plugs of the same shape are sold wired
+   both ways round, and a reversed cell destroys the board. If they do not match, swap the
+   wires in the plug; do not let them touch.
+3. **Flash over USB, before connecting the battery:** follow [Install](#install).
+   Press **RST**. The animation above plays on the screen.
+4. **Connect the battery.** The percentage appears at the top right within ten seconds;
+   `PWR` means the board sees no cell. It charges whenever USB is plugged in.
+5. **Set your region** in the app ([First start](#first-start)) and give the board a name.
+6. **Check it.** *Radio* page: the frequency should match your region. Send a
+   direct message to a second board; the app shows it as delivered.
+7. **Case.** Keep the antenna outside any metal and leave PRG, RST and USB reachable.
+   Do not pinch the battery or its wires.
+
+A second board built the same way gives you something to test with. Set the same region,
+preset and channel on both.
 
 ## Install
 
@@ -70,7 +112,7 @@ A new board starts in Meshtastic mode with the US region.
 
 - **Meshtastic:** set the region in the app under *LoRa*. Supported: US, EU_868, JP,
   ANZ, KR, TW, RU, IN, NZ_865, TH, UA_868, MY_919, SG_923, PH_868, PH_915, KZ_863,
-  NP_865, BR_902. 433 MHz regions are not possible on this hardware.
+  NP_865, BR_902, EU_866, EU_N_868. 433 MHz regions are not possible on this hardware.
 - **MeshCore:** starts on 910.525 MHz, SF7, 62.5 kHz. Set the radio preset your local
   network uses in the app.
   The board sends a short-range advert when it enters MeshCore mode, so set your region's
@@ -100,6 +142,37 @@ name, forget the device in its Bluetooth settings and search again.
 | Default radio | 906.875 MHz, LongFast (SF11/250 kHz) | 910.525 MHz, SF7/62.5 kHz | set by the app |
 | Identity | node number and keys on the board, name set in the app | its own identity, contacts and channels | held by the app |
 | Repeats others' packets | yes (`AT+REPEATER=0` stops it) | only with "client repeat" on in the app | never |
+
+### Meshtastic features
+
+Igigi follows Meshtastic 2.8.4. Everything the app writes is stored and read back; what
+the board acts on:
+
+| | |
+|---|---|
+| Radio | all presets for 863-928 MHz including Lite, Narrow and Medium Turbo; frequency slot, offset and override; hop limit; power; receive boost; ignore MQTT, ignored nodes |
+| Roles and relaying | Client, Client Mute, Router, Router Late, Client Base; every rebroadcast mode; duty-cycle limits; traffic management |
+| Messages | channels, public-key direct messages, canned messages from the PRG menu |
+| Position | fixed, or from the phone, blurred to the precision set for the channel |
+| Modules | store & forward server, range test, neighbour info, telemetry, status message, mesh beacon (on the current radio settings), MQTT through the phone |
+| Pins | external notification, detection sensor, remote hardware. Only free header pins work: 4, 6, 15, 16, 33, 34, 38-42, 47, 48 |
+| Administration | remote administration with admin keys, managed mode, settings backup on the board, favourites, ignore and mute, reboot, shut down, factory reset |
+| Screen and power | screen timeout, page carousel, flip, inverted colours, LED off, battery calibration, shut down when off USB power (a plain charger does not count as USB) |
+
+Not possible or left out:
+
+- **WiFi, web client, Ethernet:** not in this firmware. MQTT works only through a
+  phone app that is connected and has "proxy to client" on.
+- **GPS, audio, ambient light, people counter, serial module, sensors:** no hardware or no
+  driver. Set a fixed position, or let the phone supply it.
+- **Bluetooth PIN and power-saving sleep:** the settings are stored but do nothing. In Meshtastic
+  and MeshCore mode **anyone in Bluetooth range can connect**.
+- **The private key is never sent to an app**, because of the point above. You can import one.
+- **433 MHz, 2.4 GHz, and the Tiny presets** are beyond the radio or its settings.
+
+**Position is private until you share it.** As in current Meshtastic, a channel only carries
+your position once its position precision is set, and a channel with a public key gets an
+approximate one at best.
 
 ### Reticulum (Columba, MeshChatX, Sideband, `rnsd`)
 
@@ -133,9 +206,9 @@ signed by its vendor.
 
 - **Short press PRG:** next page (Home, Radio, Mesh, Last message, System).
 - **Hold PRG** (about a second): menu with Meshtastic, MeshCore, Reticulum, Send advert,
-  Pair Bluetooth, Power off and Back. Short press moves down, hold selects.
-- New messages pop up for a few seconds. The screen sleeps after 5 minutes; any
-  press wakes it.
+  Quick message (Meshtastic), Pair Bluetooth, Power off and Back. Short press moves down, hold selects.
+- New messages pop up for a few seconds. The screen sleeps after 5 minutes
+  (Meshtastic app: *Display*); any press wakes it.
 
 ### Power and battery
 
@@ -176,7 +249,8 @@ a full erase.
 | App cannot find it over Bluetooth | Close other apps that may hold the connection; look for the name in the table above; forget the old entry on the phone |
 | Reticulum app does not list it | Choose *Pair Bluetooth* in the menu and pair first |
 | No other nodes | Same region and preset as your neighbours? Is the right network on screen? |
-| MeshCore message fails | Both boards must have each other as a contact. Igigi boards in direct range do this by themselves within about 20 seconds. Otherwise send an advert from **both** (menu → *Send advert*, or in the app), then try again |
+| Screen or app says *Transmit is OFF* | The board only listens. Meshtastic app: *LoRa* → turn on *Transmit enabled* |
+| MeshCore message fails | Both boards must have each other as a contact. Igigi boards in direct range do this by themselves within about 20 seconds. Otherwise send an advert from **both** (menu → *Send advert*, or in the app), then try again. If a stored route no longer works, the board sends the message again to everyone in range by itself, which takes a few seconds |
 | Meshtastic message fails | Pick the right node: a reinstalled board gets a new ID and its old entry stays in the list. Check that both boards use the same region, preset and channel, then resend |
 | Reticulum error count climbs | Settings differ from the other nodes, or there is interference |
 | Linux: port busy or odd behaviour | ModemManager is probing it, see below |
@@ -217,13 +291,17 @@ Tested on real V4.2 boards:
 - The Meshtastic CLI, the MeshCore Python library and Reticulum each connect,
   configure and transmit over USB, one after another without a reset.
 - Over the air against stock Meshtastic 2.7.26, MeshCore companion 1.19.0 and RNode 1.86.
-- Encrypted Meshtastic direct messages between two Igigi boards.
+- Between two Igigi boards: encrypted Meshtastic direct messages, remote administration,
+  range test and telemetry; MeshCore messages over a route that no longer exists.
 - Pairing and connecting Columba over Bluetooth (with v1.5.1).
 
-Not tested yet: battery life, range, long-term stability, the phone apps with this
+Checked only by automated tests, not on the air: store & forward, neighbour info, MQTT,
+the pin modules, mesh beacon, the router roles and the European Lite and Narrow regions.
+
+Not tested yet: battery life, measured range, long-term stability, the phone apps with this
 version, a V4.3 board on the air, and regions other than the US.
 
-Not included: WiFi, MQTT, GPS, updates over the air, and running two networks at once.
+Not included: WiFi, GPS, updates over the air, and running two networks at once.
 This is young software; do not rely on it for emergencies.
 
 ## Hardware (Heltec WiFi LoRa 32 V4)
@@ -259,10 +337,11 @@ Use `--after watchdog-reset`: a plain reset over native USB tends to land back i
 - Tests that need no board: `cd crypto-kat && cargo test`
 - App test on a connected board: `tools/apptest.sh PORT` (it transmits)
 - `tools/upstream_check.py` reports new Meshtastic, MeshCore and RNode releases
+- `tools/boot_gif.sh` renders the animation at the top from the firmware's own drawing code
 - `STATUS.md` holds the engineering notes; `tools/README.md` describes the scripts
 
 **Releasing:** set the version in `Cargo.toml` and `FIRMWARE_VERSION` in `src/main.rs`, rewrite
-`docs/release-notes.md`, commit, then push a matching tag such as `v1.6.1`. GitHub tests,
+`docs/release-notes.md`, commit, then push a matching tag such as `v1.7.0`. GitHub tests,
 builds and publishes it.
 
 ## Credits and license

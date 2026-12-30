@@ -26,7 +26,8 @@ pub const MAX_ADVERT_DATA_SIZE: usize = 32;
 pub const MAX_TEXT_LEN: usize = 160;
 pub const MAX_FRAME_SIZE: usize = 176;
 
-pub const MAX_CONTACTS: usize = 160;
+/// As MeshCore's own companion firmware for this board.
+pub const MAX_CONTACTS: usize = 350;
 pub const MAX_ANON_CONTACTS: usize = 8;
 pub const MAX_GROUP_CHANNELS: usize = 16;
 pub const OFFLINE_QUEUE_SIZE: usize = 32;
@@ -436,6 +437,17 @@ struct ExpectedAck {
     contact_key: [u8; 6],
 }
 
+/// The flooded copy of a routed message, held until its acknowledgement
+/// arrives or is overdue.
+struct FloodFallback {
+    ack: u32,
+    due: u32,
+    contact_key: [u8; 6],
+    timestamp: u32,
+    pkt: Packet,
+}
+const MAX_FALLBACKS: usize = 4;
+
 #[derive(Clone, Copy)]
 struct AdvertPath {
     pubkey_prefix: [u8; 7],
@@ -462,6 +474,8 @@ pub struct McStats {
     pub rx_air_ms: u32,
     pub flood_dups: u32,
     pub direct_dups: u32,
+    /// Routed messages sent again as a flood for want of an answer.
+    pub route_fallbacks: u32,
 }
 
 /// Most recent chat message, kept for the on-device display.
@@ -521,6 +535,7 @@ pub struct MeshCore {
     seen_next: usize,
     outbound: Vec<Outbound>,
     expected_acks: [ExpectedAck; EXPECTED_ACK_TABLE_SIZE],
+    fallbacks: Vec<FloodFallback>,
     next_ack_idx: usize,
     advert_paths: Vec<AdvertPath>,
     rng: fn(&mut [u8]),
@@ -612,6 +627,7 @@ impl MeshCore {
             seen_next: 0,
             outbound: Vec::new(),
             expected_acks: [ExpectedAck::default(); EXPECTED_ACK_TABLE_SIZE],
+            fallbacks: Vec::new(),
             next_ack_idx: 0,
             advert_paths: Vec::new(),
             rng,
@@ -1071,6 +1087,7 @@ impl MeshCore {
     pub fn poll_tx(&mut self, now_ms: u32) -> Option<Vec<u8>> {
         self.service_auto_advert(now_ms);
         self.now_ms = now_ms;
+        self.service_fallbacks();
         let mut best: Option<usize> = None;
         for (i, o) in self.outbound.iter().enumerate() {
             if (now_ms.wrapping_sub(o.due) as i32) < 0 {
@@ -1465,10 +1482,33 @@ impl MeshCore {
             Some(p) => p,
             None => return (MSG_SEND_FAILED, 0, 0),
         };
-        let (rc, timeout) = self.send_to_contact(idx, pkt);
+        let (rc, mut timeout) = self.send_to_contact(idx, pkt);
         if rc != MSG_SEND_FAILED {
             let mut key = [0u8; 6];
             key.copy_from_slice(&self.contacts[idx].pub_key[..6]);
+            // A newer attempt replaces whatever was waiting for the last one.
+            self.fallbacks.retain(|f| !(f.contact_key == key && f.timestamp == timestamp));
+            if rc == MSG_SEND_SENT_DIRECT && text.len() <= MAX_TEXT_LEN - 2 {
+                // Same text and acknowledgement, different bytes: a node
+                // that did see the first copy does not drop this one.
+                let n = 5 + text.len();
+                temp[n] = 0;
+                temp[n + 1] = if attempt > 3 { attempt ^ 0x80 } else { attempt | 0x80 };
+                if let Some(pkt) = self.create_datagram(TYPE_TXT_MSG, dest_hash, &secret, &temp[..n + 2]) {
+                    let flood = self.flood_timeout(self.est_airtime(pkt.raw_len()));
+                    if self.fallbacks.len() >= MAX_FALLBACKS {
+                        self.fallbacks.remove(0);
+                    }
+                    self.fallbacks.push(FloodFallback {
+                        ack: expected_ack,
+                        due: self.now_ms.wrapping_add(timeout),
+                        contact_key: key,
+                        timestamp,
+                        pkt,
+                    });
+                    timeout += flood;
+                }
+            }
             self.expected_acks[self.next_ack_idx] = ExpectedAck {
                 ack: expected_ack,
                 msg_sent: self.now_ms,
@@ -1477,6 +1517,19 @@ impl MeshCore {
             self.next_ack_idx = (self.next_ack_idx + 1) % EXPECTED_ACK_TABLE_SIZE;
         }
         (rc, expected_ack, timeout)
+    }
+
+    /// A message sent along a stored route that nobody acknowledged goes out
+    /// once more as a flood: the route may run through a repeater that is no
+    /// longer in range. The answer to the flood brings the new route.
+    fn service_fallbacks(&mut self) {
+        let now = self.now_ms;
+        while let Some(i) = self.fallbacks.iter().position(|f| (now.wrapping_sub(f.due) as i32) >= 0) {
+            let f = self.fallbacks.remove(i);
+            if self.send_flood(f.pkt, 0) {
+                self.stats.route_fallbacks += 1;
+            }
+        }
     }
 
     pub(super) fn send_command_data(&mut self, idx: usize, timestamp: u32, attempt: u8, txt_type: u8, text: &[u8]) -> (u8, u32) {
@@ -1936,6 +1989,7 @@ impl MeshCore {
         }
         for i in 0..EXPECTED_ACK_TABLE_SIZE {
             if self.expected_acks[i].ack == ack {
+                self.fallbacks.retain(|f| f.ack != ack);
                 let trip = self.now_ms.wrapping_sub(self.expected_acks[i].msg_sent);
                 let mut f = Vec::with_capacity(9);
                 f.push(PUSH_CODE_SEND_CONFIRMED);

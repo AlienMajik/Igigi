@@ -192,6 +192,12 @@ impl<'a> R<'a> {
     }
 }
 
+/// Bare varints of a packed repeated field.
+pub fn packed_varints(d: &[u8]) -> impl Iterator<Item = u64> + '_ {
+    let mut r = R::new(d);
+    core::iter::from_fn(move || if r.pos < r.d.len() { r.varint() } else { None })
+}
+
 impl<'a> Iterator for R<'a> {
     type Item = (u32, Val<'a>);
 
