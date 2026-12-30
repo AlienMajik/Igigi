@@ -345,8 +345,9 @@ This is young software; do not rely on it for emergencies.
   board can use it and copy its keys. If you lose one, change your channel keys and make a new
   identity.
 - **MeshCore** apps you have paired can export the private key, as with the original firmware.
-- v1.7.1 went through a security review; `STATUS.md` lists what was found, fixed and left. Please
-  report problems through the repository's Issues page, without details that would help an attacker.
+- v1.7.1 went through a security review; `STATUS.md` lists what was found, fixed and left. Found
+  a new problem? [Report it privately](https://github.com/AlienMajik/Igigi/security/advisories/new),
+  not on the Issues page. See `SECURITY.md`.
 
 ## Hardware (Heltec WiFi LoRa 32 V4)
 
