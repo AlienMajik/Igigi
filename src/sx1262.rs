@@ -701,7 +701,7 @@ where
         let symbols = self.config.preamble_length as u64 + 13 + blocks * (self.config.coding_rate as u64 + 4);
         let limit_ms = (symbols * sym_us * 3 / 2000).max(2_000) as u32;
 
-        for _ in 0..limit_ms {
+        for ms in 0..limit_ms {
 
             if self.dio1.is_high().unwrap_or(false) {
                 let irq = self.get_irq_status()?;
@@ -714,6 +714,11 @@ where
                 }
             }
 
+            // The slowest settings take longer than the watchdog allows.
+            #[cfg(target_arch = "xtensa")]
+            if ms % 1000 == 0 {
+                unsafe { esp_idf_sys::esp_task_wdt_reset() };
+            }
             FreeRtos::delay_ms(1);
         }
         self.set_standby()?;

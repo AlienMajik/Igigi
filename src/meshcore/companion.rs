@@ -497,7 +497,7 @@ impl MeshCore {
                         Self::update_contact_from_frame(&mut c, &mut last_mod, cmd);
                         c.lastmod = last_mod;
                         c.sync_since = 0;
-                        if c.pub_key.iter().all(|&b| b == 0) || c.pub_key == self.ident.pub_key {
+                        if c.typ == ADV_TYPE_NONE || c.pub_key.iter().all(|&b| b == 0) || c.pub_key == self.ident.pub_key {
                             self.err(ERR_CODE_ILLEGAL_ARG);
                         } else if let Some(slot) = self.allocate_contact_slot(false) {
                             self.contacts[slot] = c;

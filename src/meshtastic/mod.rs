@@ -534,8 +534,10 @@ pub const PROTOCOL_VERSION: &str = "2.8.4.igigi";
 pub const ERR_NO_INTERFACE: u8 = 4;
 pub const ERR_TOO_LARGE: u8 = 7;
 pub const ERR_DUTY_CYCLE: u8 = 9;
+const ERR_NO_CHANNEL: u8 = 6;
 const ERR_BAD_REQUEST: u8 = 32;
 const ERR_NOT_AUTHORIZED: u8 = 33;
+const ERR_PKI_FAILED: u8 = 34;
 const ERR_UNKNOWN_KEY: u8 = 35;
 const ERR_BAD_SESSION: u8 = 36;
 const ERR_KEY_UNAUTHORIZED: u8 = 37;
@@ -654,6 +656,10 @@ impl MeshtasticHandler {
         }
     }
 
+    fn channel_exists(&self, index: u8) -> bool {
+        index == 0 || self.secondary_channels.get(index as usize - 1).map_or(false, |c| c.is_some())
+    }
+
     fn channel_by_index(&self, index: u8) -> &Channel {
         match index {
             0 => &self.primary_channel,
@@ -685,7 +691,9 @@ impl MeshtasticHandler {
             pkt.via_mqtt,
         );
         match d.port {
-            PortNum::NodeInfo => self.db.set_user(pkt.from, &d.payload),
+            PortNum::NodeInfo => {
+                self.db.learn_user(pkt.from, &d.payload);
+            }
             PortNum::Position => {
                 self.db.set_position(pkt.from, &d.payload);
                 // A GPS node's clock is good enough until an app sets ours.
@@ -1034,7 +1042,15 @@ impl MeshtasticHandler {
 
 
     pub fn next_packet_id(&mut self) -> u32 {
+        // Counter below, random above, like stock. With plain counting anyone
+        // could send junk under our number with the ids we would use next,
+        // and neighbours would drop our real packets as duplicates.
         self.last_packet_id = self.last_packet_id.wrapping_add(1);
+        if let Some(rng) = self.rng {
+            let mut r = [0u8; 4];
+            rng(&mut r);
+            self.last_packet_id = (self.last_packet_id & 0x3FF) | (u32::from_le_bytes(r) << 10);
+        }
         if self.last_packet_id == 0 {
             self.last_packet_id = 1;
         }
@@ -1057,6 +1073,10 @@ impl MeshtasticHandler {
             return None;
         }
         let mut packet = packet::parse_lora_packet(data)?;
+        // Not a sender: an answer would go to nobody or to everybody.
+        if packet.from == 0 || packet.from == 0xFFFF_FFFF {
+            return None;
+        }
         packet.rx_rssi = rssi;
         packet.rx_snr = snr;
         packet.rx_time = self.epoch_now();
@@ -1203,6 +1223,14 @@ impl MeshtasticHandler {
         self.db.get(to).and_then(|n| n.public_key())
     }
 
+    /// Would go out under the recipient's key if it were shorter.
+    fn key_known_but_too_long(&self, to: u32, data: &[u8]) -> bool {
+        // Only the port field matters for the choice, so ask with that alone.
+        let mut port = pb::W::new();
+        port.varint(1, pb::find_num(data, 1).unwrap_or(0));
+        self.pkc_key_for(to, data).is_none() && self.pkc_key_for(to, &port.0).is_some()
+    }
+
     fn next_nonce(&mut self) -> u32 {
         // xorshift32: unpredictability is not needed (the CCM nonce also
         // carries the packet id and sender), only variation.
@@ -1239,6 +1267,7 @@ impl MeshtasticHandler {
                 let enc = pkc::encrypt(&private, &key, self.node_id, id, extra, data)?;
                 (Vec::from_slice(&enc).ok()?, 0)
             }
+            None if !self.channel_exists(channel_index) => return None,
             None => {
                 let channel = self.channel_by_index(channel_index);
                 (channel.encrypt(id, self.node_id, data)?, channel.hash())
@@ -1260,6 +1289,9 @@ impl MeshtasticHandler {
     /// A frame on `channel` that carries another node's number as sender
     /// (store & forward replays messages under their author's name).
     pub fn create_packet_as(&mut self, from: u32, to: u32, channel: u8, hops: u8, data: &[u8]) -> Option<Vec<u8, 256>> {
+        if !self.channel_exists(channel) {
+            return None;
+        }
         let id = self.next_packet_id();
         let ch = self.channel_by_index(channel);
         let enc = ch.encrypt(id, from, data)?;
@@ -1896,7 +1928,15 @@ impl MeshtasticHandler {
                     }
                     if pkt.pki && !matches!(pkt.port, PortNum::Position | PortNum::NodeInfo | PortNum::Routing | PortNum::Traceroute) {
                         // The app may know a key this board has forgotten.
-                        if let (Some(k), None) = (pkt.public_key, self.db.get(pkt.to).and_then(|n| n.public_key())) {
+                        let known = self.db.get(pkt.to).and_then(|n| n.public_key());
+                        if known.is_some() && pkt.public_key.is_some() && known != pkt.public_key {
+                            // One of the two is wrong; do not guess.
+                            if let Some(nak) = self.encode_app_nak(pkt.id, ERR_PKI_FAILED) {
+                                self.pending_responses.push_back(nak);
+                            }
+                            return None;
+                        }
+                        if let (Some(k), None) = (pkt.public_key, known) {
                             let mut user = pb::W(self.db.get(pkt.to).map_or(alloc::vec::Vec::new(), |n| n.user.to_vec()));
                             user.bytes(8, &k);
                             self.db.set_user(pkt.to, &user.0);
@@ -1911,6 +1951,21 @@ impl MeshtasticHandler {
                             }
                             return None;
                         }
+                    }
+                    if self.key_known_but_too_long(pkt.to, &data) {
+                        // The app did not mark it private, but it would have
+                        // been. Do not let a few bytes decide who can read it.
+                        if let Some(nak) = self.encode_app_nak(pkt.id, ERR_TOO_LARGE) {
+                            self.pending_responses.push_back(nak);
+                        }
+                        return None;
+                    }
+                    if self.pkc_key_for(pkt.to, &data).is_none() && !self.channel_exists(pkt.channel) {
+                        // Never send it on another channel instead.
+                        if let Some(nak) = self.encode_app_nak(pkt.id, ERR_NO_CHANNEL) {
+                            self.pending_responses.push_back(nak);
+                        }
+                        return None;
                     }
                     let hops = if pkt.hop_limit == 0 { self.settings.hop_limit } else { pkt.hop_limit };
                     self.create_packet_raw(pkt.to, pkt.id, pkt.channel, hops, pkt.want_ack, &data)
@@ -2402,9 +2457,9 @@ impl MeshtasticHandler {
     fn encode_metadata_body(&self) -> Vec<u8, 128> {
         let mut meta = pb::W::new();
         // Pages for things this board or firmware does not have: serial
-        // module, audio, ambient light, pax counter, Bluetooth PIN, WiFi and
+        // module, audio, ambient light, pax counter, WiFi and
         // TAK. (Range test is offered, though stock 2.8 hides it.)
-        const EXCLUDED: u64 = 0x0002 | 0x0080 | 0x0400 | 0x1000 | 0x2000 | 0x4000 | 0x20000;
+        const EXCLUDED: u64 = 0x0002 | 0x0080 | 0x0400 | 0x1000 | 0x4000 | 0x20000;
         meta.bytes(1, PROTOCOL_VERSION.as_bytes())
             .varint(2, 25)
             .boolean(3, true)
@@ -3425,6 +3480,107 @@ mod node_list_tests {
     }
 
     // ---- parity with stock 2.8.4 ----
+
+    // ---- security audit, v1.7.1 ----
+
+    #[test]
+    fn a_stranger_cannot_replace_a_known_key() {
+        let (a, mut b) = pair();
+        let good = a.public_key.unwrap();
+        assert_eq!(b.db.get(0xAAAA_0001).unwrap().public_key(), Some(good));
+        // Same node number, another key or none.
+        for key in [Some([0x66; 32]), None] {
+            let mut evil = MeshtasticHandler::new(0xAAAA_0001);
+            if let Some(k) = key {
+                evil.set_private_key(k);
+            }
+            let info = evil.create_node_info_packet().unwrap();
+            b.process_lora_packet(&info, -80, 5.0);
+            assert_eq!(b.db.get(0xAAAA_0001).unwrap().public_key(), Some(good));
+        }
+        // Removing the node lets it introduce itself again.
+        b.db.remove(0xAAAA_0001);
+        let mut new = MeshtasticHandler::new(0xAAAA_0001);
+        new.set_private_key([0x66; 32]);
+        b.process_lora_packet(&new.create_node_info_packet().unwrap(), -80, 5.0);
+        assert_eq!(b.db.get(0xAAAA_0001).unwrap().public_key(), new.public_key);
+    }
+
+    #[test]
+    fn hostile_lengths_are_refused() {
+        // On the board (32 bits) the largest one wrapped around; here it is
+        // the conversion and bounds that are tested.
+        for len in [&[0x7F][..], &[0xFF, 0xFF, 0xFF, 0xFF, 0x0F], &[0xFF; 9], &[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1]] {
+            let mut d = vec![8, 1, 0x12];
+            d.extend_from_slice(len);
+            assert!(protobuf::decode_data(&d).is_none());
+        }
+    }
+
+    #[test]
+    fn packet_ids_cannot_be_predicted_and_bad_senders_are_dropped() {
+        let (mut a, mut b) = pair();
+        a.rng = Some(test_rng);
+        let ids: std::vec::Vec<u32> = (0..50).map(|_| a.next_packet_id()).collect();
+        assert!(ids.windows(2).all(|w| w[1] != w[0].wrapping_add(1)));
+        for from in [0u32, 0xFFFF_FFFF] {
+            let mut f = a.create_text_message(0xBBBB_0002, "x").unwrap();
+            f[4..8].copy_from_slice(&from.to_le_bytes());
+            assert!(b.process_lora_packet(&f, -80, 5.0).is_none());
+        }
+        assert!(a.create_packet_raw(0xFFFF_FFFF, 0, 4, 3, false, &[8, 1]).is_none(), "channel 4 does not exist");
+    }
+
+    #[test]
+    fn a_long_direct_message_does_not_fall_back_to_the_channel_key() {
+        let (a, _) = pair();
+        let data = |n: usize| {
+            let mut d = pb::W::new();
+            d.varint(1, 1).bytes(2, &std::vec![b'x'; n]);
+            d.0
+        };
+        assert!(!a.key_known_but_too_long(0xBBBB_0002, &data(200)));
+        assert!(a.key_known_but_too_long(0xBBBB_0002, &data(230)));
+        assert!(!a.key_known_but_too_long(0xFFFF_FFFF, &data(230)), "broadcasts use the channel");
+        assert!(!a.key_known_but_too_long(0xCCCC_0003, &data(230)), "no key known");
+    }
+
+    #[test]
+    fn random_and_damaged_packets_never_panic() {
+        let mut x = 0x1234_5678u32;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        let (mut a, mut b) = pair();
+        for i in 0..60_000u32 {
+            let f: std::vec::Vec<u8> = if i % 3 == 0 {
+                (0..rnd() % 256).map(|_| rnd() as u8).collect()
+            } else {
+                // Well encrypted rubbish, starting like a real message.
+                let port = [1u32, 3, 4, 5, 6, 34, 65, 66, 67, 70, 71][rnd() as usize % 11];
+                let mut d = pb::W::new();
+                let body: std::vec::Vec<u8> = (0..rnd() % 60).map(|_| rnd() as u8).collect();
+                d.varint(1, port as u64).bytes(2, &body);
+                let mut d = d.0;
+                for _ in 0..rnd() % 4 {
+                    let at = rnd() as usize % d.len();
+                    d[at] = rnd() as u8;
+                }
+                let to = if i % 2 == 0 { 0xBBBB_0002 } else { 0xFFFF_FFFF };
+                a.create_packet_raw(to, 0, 0, 3, false, &d).map_or(vec![], |v| v.to_vec())
+            };
+            if let Some(p) = b.process_lora_packet(&f, -80, 5.0) {
+                let _ = b.handle_remote_admin(&p);
+                let _ = b.create_traceroute_reply(&p);
+                let _ = encode_fromradio_packet(&p);
+            }
+            let app: std::vec::Vec<u8> = (0..rnd() % 80).map(|_| rnd() as u8).collect();
+            let _ = parse_toradio_meshpacket(&app);
+        }
+    }
 
     fn test_rng(b: &mut [u8]) {
         use std::sync::atomic::{AtomicU8, Ordering};

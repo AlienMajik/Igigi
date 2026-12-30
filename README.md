@@ -39,13 +39,24 @@ one network it does not hear the other two.
 This is how the boards Igigi is developed on were put together. You need no soldering
 iron if your battery already has the right plug.
 
-**Parts**
+**The kit used:** a "Heltec V4 Meshtastic LoRa Kit" (2-pack, the version without GPS), assembly
+required. Each board comes with:
+
+- Heltec WiFi LoRa 32 V4: ESP32-S3R2, SX1262, up to 28 ± 1 dBm, 2 MB PSRAM, 16 MB flash
+- LoRa antenna
+- 3000 mAh rechargeable battery
+- protective case
+
+Two boards are what you want for testing. Before ordering, check that the kit is the version for
+your region's band.
+
+**Or buy the parts separately**
 
 | Part | What to get |
 |---|---|
 | Board | Heltec WiFi LoRa 32 **V4**, the 863-928 MHz version. The development boards are V4.2; the version is printed on the board |
 | LoRa antenna | made for your region's band (902-928 MHz in the US, 863-870 MHz in Europe), with a plug that fits the board's LoRa socket |
-| Battery (optional) | one 3.7 V lithium cell **with a protection circuit** and a plug that fits the battery socket on the back |
+| Battery (optional) | one 3.7 V lithium cell (the kit's is 3000 mAh) **with a protection circuit** and a plug that fits the battery socket on the back |
 | Cable | USB-C, able to carry data |
 
 **Steps**
@@ -127,11 +138,23 @@ staying within your country's frequency, power and duty-cycle rules.
 
 | Network | Bluetooth name | USB |
 |---|---|---|
-| Meshtastic | `Igigi XXXX` | yes |
-| MeshCore | `Igigi XXXX` | yes |
-| Reticulum | `RNode XXXX` (pairing needed) | yes |
+| Meshtastic | `Igigi XXXX`, pairing with PIN | yes |
+| MeshCore | `Igigi XXXX`, pairing with PIN | yes |
+| Reticulum | `RNode XXXX`, pairing with PIN | yes |
 
 `XXXX` is the end of the board's node ID, so two boards are easy to tell apart.
+
+**Pairing over Bluetooth.** The first time a phone connects, the board shows a six-digit PIN
+on its screen; type it on the phone. After that the phone reconnects by itself. Without the PIN
+nobody can read your messages, send as you or change settings. The board remembers six pairings
+and then forgets the oldest; `Igigi XXXX` and `RNode XXXX` count as two. A device that connects
+but does not pair is disconnected after 20 seconds, or a minute if a PIN is on the screen. The
+phone or computer needs Bluetooth 4.2 security (LE Secure Connections).
+
+**Leave the PIN on random.** You can set a fixed one in the Bluetooth settings of the Meshtastic
+app or as the device PIN in the MeshCore app, but a PIN that never changes can be worked out bit
+by bit. The board therefore stops using it after three failed tries and shows random ones. After
+ten failed tries nobody can pair until you choose *Pair Bluetooth* in the menu.
 
 **Meshtastic and MeshCore:** search for the board in the app and connect. The board
 switches network when the app starts talking to it. If your phone still shows an older
@@ -165,9 +188,10 @@ Not possible or left out:
   phone app that is connected and has "proxy to client" on.
 - **GPS, audio, ambient light, people counter, serial module, sensors:** no hardware or no
   driver. Set a fixed position, or let the phone supply it.
-- **Bluetooth PIN and power-saving sleep:** the settings are stored but do nothing. In Meshtastic
-  and MeshCore mode **anyone in Bluetooth range can connect**.
-- **The private key is never sent to an app**, because of the point above. You can import one.
+- **Power-saving sleep:** the setting is stored but does nothing.
+- **Bluetooth** follows the app's PIN setting: random, fixed or none. With *No PIN* **anyone in
+  Bluetooth range can use the board** in Meshtastic mode. It cannot be switched off.
+- **The private key is never sent to an app.** You can import one.
 - **433 MHz, 2.4 GHz, and the Tiny presets** are beyond the radio or its settings.
 
 **Position is private until you share it.** As in current Meshtastic, a channel only carries
@@ -183,8 +207,7 @@ channel statistics, airtime limits, CSMA and battery reports a real RNode sends.
 - **USB:** add an `RNodeInterface` with the board's serial port (in MeshChatX:
   Interfaces → RNode, pick the port). The board switches to Reticulum mode by
   itself when the app opens the port.
-- **Bluetooth:** put the board in Reticulum mode first (long press → Reticulum),
-  or choose **Pair Bluetooth** in the menu, which does it for you. It then
+- **Bluetooth:** put the board in Reticulum mode first (long press → Reticulum). It then
   advertises as **`RNode XXXX`** and must be **paired** before an app will use
   it — Reticulum and Columba only talk to bonded devices:
   1. Phone or computer Bluetooth settings (or Columba's RNode wizard) → pair
@@ -194,7 +217,7 @@ channel statistics, airtime limits, CSMA and battery reports a real RNode sends.
 - `AT+BT` shows the Bluetooth name and paired count, `AT+BTPAIR` shows a PIN,
   `AT+BTUNPAIR` forgets all paired devices. `rnodeconf -p` also starts pairing.
 - In the other two modes the board advertises as `Igigi XXXX` on a
-  different Bluetooth address — so a phone keeps the two apart.
+  different Bluetooth address — so a phone keeps the two apart and pairs with each once.
 
 A host can store radio settings on the board (`rnodeconf --tnc ...`); they are
 restored at boot. Igigi's identity and firmware cannot be rewritten by
@@ -247,7 +270,9 @@ a full erase.
 | Blank screen after flashing | Press RST. If still blank, erase and install again |
 | Blank screen in use | It sleeps after 5 minutes: press PRG. If it was powered off: press RST |
 | App cannot find it over Bluetooth | Close other apps that may hold the connection; look for the name in the table above; forget the old entry on the phone |
-| Reticulum app does not list it | Choose *Pair Bluetooth* in the menu and pair first |
+| Reticulum app does not list it | Switch the board to Reticulum mode and pair first |
+| Meshtastic: messages to a node fail after it was reinstalled | It has a new key, and the board does not accept a new key for a node it knows. Remove the node in the app; it comes back with the new key |
+| It connects, then drops, or no PIN is asked | Forget the board in the phone's Bluetooth settings, then connect again and enter the PIN on the board's screen. *Pair Bluetooth* in the menu shows a new PIN. To start over, send `AT+BTUNPAIR` over USB and forget the board on every phone |
 | No other nodes | Same region and preset as your neighbours? Is the right network on screen? |
 | Screen or app says *Transmit is OFF* | The board only listens. Meshtastic app: *LoRa* → turn on *Transmit enabled* |
 | MeshCore message fails | Both boards must have each other as a contact. Igigi boards in direct range do this by themselves within about 20 seconds. Otherwise send an advert from **both** (menu → *Send advert*, or in the app), then try again. If a stored route no longer works, the board sends the message again to everyone in range by itself, which takes a few seconds |
@@ -280,6 +305,7 @@ or over Bluetooth UART. `AT+HELP` lists them all. After using an app, pause a se
 | `AT+MODE`, `AT+MODE=1`/`2`/`3` | show, or select Meshtastic / MeshCore / Reticulum |
 | `AT+MT`, `AT+MCINFO`, `AT+RN` | details for each network |
 | `AT+NODES` | Meshtastic node list |
+| `AT+RNG` | random number self-test: the numbers must differ every time |
 | `AT+BT`, `AT+BTPAIR`, `AT+BTUNPAIR` | Bluetooth state, show a PIN, forget paired devices |
 | `AT+REPEATER=0`/`1` | Meshtastic rebroadcasting off / on |
 | `AT+POWEROFF` | switch off |
@@ -294,6 +320,10 @@ Tested on real V4.2 boards:
 - Between two Igigi boards: encrypted Meshtastic direct messages, remote administration,
   range test and telemetry; MeshCore messages over a route that no longer exists.
 - Pairing and connecting Columba over Bluetooth (with v1.5.1).
+- Bluetooth access, with a second board playing the intruder: without the PIN, with a wrong one,
+  or pairing in a way that skips it, nothing can be read, written or received, in all three modes.
+- From a Linux computer over Bluetooth: Reticulum (link, packets and a transfer over the air), the
+  Meshtastic CLI and the MeshCore library.
 
 Checked only by automated tests, not on the air: store & forward, neighbour info, MQTT,
 the pin modules, mesh beacon, the router roles and the European Lite and Narrow regions.
@@ -303,6 +333,19 @@ version, a V4.3 board on the air, and regions other than the US.
 
 Not included: WiFi, GPS, updates over the air, and running two networks at once.
 This is young software; do not rely on it for emergencies.
+
+## Security
+
+- **Over the radio:** private channels and direct messages are encrypted by the network you use.
+  Everybody has the key of the default public channel. A node's name and position are only as
+  true as its sender: compare keys with people who matter to you.
+- **Over Bluetooth:** a PIN is required, see [Connect an app](#connect-an-app).
+- **With the board in hand:** USB needs no PIN and the memory is not encrypted. Whoever has your
+  board can use it and copy its keys. If you lose one, change your channel keys and make a new
+  identity.
+- **MeshCore** apps you have paired can export the private key, as with the original firmware.
+- v1.7.1 went through a security review; `STATUS.md` lists what was found, fixed and left. Please
+  report problems through the repository's Issues page, without details that would help an attacker.
 
 ## Hardware (Heltec WiFi LoRa 32 V4)
 
@@ -341,7 +384,7 @@ Use `--after watchdog-reset`: a plain reset over native USB tends to land back i
 - `STATUS.md` holds the engineering notes; `tools/README.md` describes the scripts
 
 **Releasing:** set the version in `Cargo.toml` and `FIRMWARE_VERSION` in `src/main.rs`, rewrite
-`docs/release-notes.md`, commit, then push a matching tag such as `v1.7.0`. GitHub tests,
+`docs/release-notes.md`, commit, then push a matching tag such as `v1.7.1`. GitHub tests,
 builds and publishes it.
 
 ## Credits and license

@@ -65,7 +65,7 @@ pub enum DecryptResult {
     },
 }
 
-const FIRMWARE_VERSION: &str = "Igigi v1.7.0";
+const FIRMWARE_VERSION: &str = "Igigi v1.7.1";
 const BAUD_RATE: u32 = 115200;
 const RX_BUFFER_SIZE: usize = 512;
 const DEFAULT_FREQUENCY: u32 = 915_000_000;
@@ -212,7 +212,11 @@ impl NodeIdentity {
     fn generate_random_private_key(hardware_serial: &[u8; 8]) -> [u8; 32] {
         let mut random_bytes = [0u8; 32];
         unsafe {
+            // Runs before Bluetooth starts, when the generator has no radio
+            // noise to draw on; this gives it another source.
+            esp_idf_sys::bootloader_random_enable();
             esp_idf_sys::esp_fill_random(random_bytes.as_mut_ptr() as *mut _, 32);
+            esp_idf_sys::bootloader_random_disable();
         }
         let mut seed_input = [0u8; 40];
         seed_input[0..32].copy_from_slice(&random_bytes);
@@ -244,13 +248,7 @@ impl NodeIdentity {
 
     fn read_hardware_serial() -> [u8; 8] {
         let mut serial = [0u8; 8];
-        unsafe {
-            let efuse_base: *const u32 = 0x6001A044 as *const u32;
-            let word0 = core::ptr::read_volatile(efuse_base);
-            let word1 = core::ptr::read_volatile(efuse_base.add(1));
-            serial[0..4].copy_from_slice(&word0.to_le_bytes());
-            serial[4..8].copy_from_slice(&word1.to_le_bytes());
-        }
+        serial[..6].copy_from_slice(&Self::read_mac_address());
         serial
     }
 
@@ -593,6 +591,8 @@ fn antenna_power_for(sx_dbm: i8) -> i8 {
 
 const NVS_KEY_MODE: &str = "mode";
 const NVS_KEY_MC_PREFS: &str = "mc_prefs";
+/// Set once the old auto-add default has been corrected.
+const NVS_KEY_MC_AUTOADD: &str = "mc_autoadd";
 const NVS_KEY_MC_CHANNELS: &str = "mc_chan";
 const NVS_KEY_MC_CONTACTS: &str = "mc_contacts";
 const NVS_KEY_MC_IDENT: &str = "mc_ident";
@@ -752,11 +752,15 @@ struct Igigi<SPI, NSS, RESET, BUSY, DIO1, CTX = sx1262::NoFemCtx> {
     mt_acked_head: usize,
     /// A radio change made by remote control waits for the answer to go out.
     mt_retune_at: Option<u32>,
+    /// Answers to strangers' questions still allowed, and since when.
+    mt_answers: (u8, u32),
     mt_shutdown_at: Option<u32>,
     mt_ext_save_due: Option<u32>,
     on_battery_since: Option<u32>,
     /// When the "transmit is off" warning was last shown.
     tx_off_warned: Option<u32>,
+    /// A pairing PIN is on the screen.
+    bt_pin_shown: bool,
 }
 
 impl<SPI, NSS, RESET, BUSY, DIO1, CTX, E> Igigi<SPI, NSS, RESET, BUSY, DIO1, CTX>
@@ -806,6 +810,15 @@ where
                 log::info!("[MeshCore] stored TX power converted to radio level {}", b[43] as i8);
             }
             mc.load_prefs(&b);
+            // Up to v1.7.0 "overwrite the oldest contact" was on unless the
+            // app turned it off, so a stored 1 is not the owner's choice.
+            if nvs::get_u8(NVS_KEY_MC_AUTOADD).is_none() && mc.prefs.autoadd_config == meshcore::node::AUTO_ADD_OVERWRITE_OLDEST {
+                mc.prefs.autoadd_config = 0;
+                mc.prefs_dirty = true;
+            }
+        }
+        if nvs::get_u8(NVS_KEY_MC_AUTOADD).is_none() {
+            nvs::set_u8(NVS_KEY_MC_AUTOADD, 1);
         }
         if let Some(b) = nvs::get_blob(NVS_KEY_MC_CHANNELS) {
             mc.load_channels(&b);
@@ -898,10 +911,12 @@ where
             mt_acked: [(0, 0, 0); 8],
             mt_acked_head: 0,
             mt_retune_at: None,
+            mt_answers: (6, 0),
             mt_shutdown_at: None,
             mt_ext_save_due: None,
             on_battery_since: None,
             tx_off_warned: None,
+            bt_pin_shown: false,
         }
     }
 
@@ -1417,10 +1432,17 @@ where
             let _ = uart.write(b"NOISE: ");
             write_i16(uart, if n > 0 { (sum / n) as i16 } else { 0 });
             let _ = uart.write(b" dBm\r\nOK\r\n");
+        } else if cmd.starts_with(b"AT+RNG") {
+            // Self-test: these must differ every time.
+            for _ in 0..4 {
+                write_u32(uart, rng::random_u32());
+                let _ = uart.write(b"\r\n");
+            }
+            let _ = uart.write(if rng::is_healthy() { b"OK\r\n" as &[u8] } else { b"ERROR\r\n" });
         } else if cmd.starts_with(b"AT+BTPAIR") {
             let pin = self.bt_pair();
             let _ = uart.write(b"Bluetooth name: ");
-            let _ = uart.write(self.rnode_ble_name().as_bytes());
+            let _ = uart.write(self.current_ble_name().as_bytes());
             let _ = uart.write(b"\r\nPIN: ");
             write_u32(uart, pin);
             let _ = uart.write(b"\r\nOK\r\n");
@@ -1431,7 +1453,7 @@ where
             let _ = uart.write(b"Bluetooth name: ");
             if self.ble.is_rnode_profile() {
                 let _ = uart.write(self.rnode_ble_name().as_bytes());
-                let _ = uart.write(b" (Reticulum, PIN pairing)");
+                let _ = uart.write(b" (Reticulum)");
             } else {
                 let _ = uart.write(self.ble_name("Igigi").as_bytes());
             }
@@ -1542,7 +1564,8 @@ where
             let _ = uart.write(b" AT+MT - Meshtastic radio, clock, counters\r\n");
             let _ = uart.write(b" AT+RN - Reticulum radio, noise floor, queue\r\n");
             let _ = uart.write(b" AT+BT - Bluetooth name and paired devices\r\n");
-            let _ = uart.write(b" AT+BTPAIR - Reticulum mode + show pairing PIN\r\n");
+            let _ = uart.write(b" AT+BTPAIR - Show a pairing PIN\r\n");
+            let _ = uart.write(b" AT+RNG - Random number self-test\r\n");
             let _ = uart.write(b" AT+BTUNPAIR - Forget paired devices\r\n");
             let _ = uart.write(b" AT+NODES - Meshtastic node list\r\n");
             let _ = uart.write(b" AT+NODESAVE - Write node list to flash now\r\n");
@@ -2167,11 +2190,9 @@ where
             self.meshcore.identity_dirty = false;
             nvs::set_blob(NVS_KEY_MC_IDENT, &self.meshcore.ident.prv_key);
         }
-        if let Some(t) = self.meshcore.contacts_dirty_at {
-            if now.wrapping_sub(t) > meshcore::node::LAZY_CONTACTS_WRITE_DELAY {
-                self.meshcore.contacts_dirty_at = None;
-                self.save_mc_contacts();
-            }
+        if self.meshcore.contacts_save_due(now) {
+            self.meshcore.contacts_saved();
+            self.save_mc_contacts();
         }
         if let Some(t) = self.meshcore.advert_blobs_dirty_at {
             if now.wrapping_sub(t) > MC_ADVERTS_SAVE_MS {
@@ -2195,7 +2216,7 @@ where
             unsafe { esp_idf_sys::esp_restart() };
         }
         if self.meshcore.reboot_requested {
-            if self.meshcore.contacts_dirty_at.is_some() {
+            if self.meshcore.contacts_unsaved() {
                 self.save_mc_contacts();
             }
             nvs::set_blob(NVS_KEY_MC_PREFS, &self.meshcore.prefs_blob());
@@ -2333,12 +2354,23 @@ where
         n
     }
 
-    /// Open Bluetooth pairing for Reticulum apps: choose a PIN, show it,
-    /// and tell a host on the cable (it may pass it to the phone).
+    fn current_ble_name(&self) -> heapless::String<16> {
+        self.ble_name(if self.mode == Mode::Reticulum { "RNode" } else { "Igigi" })
+    }
+
+    /// Who may connect, from the settings of the active network's app.
+    fn apply_pin_policy(&mut self) {
+        let (pin, open) = match self.mode {
+            Mode::Meshtastic => self.meshtastic.settings.bluetooth_pin(),
+            Mode::MeshCore => (self.meshcore.prefs.ble_pin, false),
+            Mode::Reticulum => (0, false),
+        };
+        self.ble.set_pin_policy(pin, open);
+    }
+
+    /// Choose a pairing PIN, show it, and tell a Reticulum host on the
+    /// cable (it may pass it to the phone).
     fn bt_pair(&mut self) -> u32 {
-        if self.mode != Mode::Reticulum {
-            self.set_mode(Mode::Reticulum);
-        }
         let pin = self.ble.begin_pairing();
         self.show_pin(pin);
         if self.serial_protocol == Protocol::RNode && self.serial_source != SerialSource::BleNus {
@@ -2350,9 +2382,10 @@ where
     fn show_pin(&mut self, pin: u32) {
         use core::fmt::Write;
         let mut title: heapless::String<21> = heapless::String::new();
-        let _ = write!(title, "Pair {}", self.rnode_ble_name());
+        let _ = write!(title, "Pair {}", self.current_ble_name());
         let mut text: heapless::String<64> = heapless::String::new();
         let _ = write!(text, "PIN  {:03} {:03}     Enter it on the  phone or computer", pin / 1000, pin % 1000);
+        self.bt_pin_shown = true;
         self.ui_note = Some((title, text, 60_000));
     }
 
@@ -2468,6 +2501,21 @@ where
         self.air_busy_until = millis();
     }
 
+    /// Anyone may ask for our name, position, telemetry or a route. Six
+    /// answers in a row, then one every ten seconds, so that nobody can
+    /// make this board fill the channel.
+    fn mt_may_answer(&mut self, now: u32) -> bool {
+        let (left, since) = &mut self.mt_answers;
+        let earned = now.wrapping_sub(*since) / 10_000;
+        if earned > 0 {
+            *left = (*left as u32 + earned).min(6) as u8;
+            *since = now;
+        }
+        let ok = *left > 0;
+        *left = left.saturating_sub(1);
+        ok
+    }
+
     /// Deliver a received LoRa frame according to the mode the radio is in.
     /// Returns true if the frame may also be rebroadcast.
     #[inline(never)]
@@ -2555,7 +2603,11 @@ where
                     // Remote control, by nodes the owner authorised.
                     if let Some(answer) = self.meshtastic.handle_remote_admin(&packet) {
                         self.mt_queue(answer, now.wrapping_add(150));
-                        self.mt_retune_at = Some(now.wrapping_add(5_000));
+                        // Only if it changed something: refused commands
+                        // must not hold up the owner's own changes.
+                        if self.meshtastic.radio_dirty && self.mt_retune_at.is_none() {
+                            self.mt_retune_at = Some(now.wrapping_add(5_000));
+                        }
                         return false;
                     }
                 }
@@ -2651,6 +2703,7 @@ where
                         }
                         PortNum::NodeInfo
                             if d.want_response
+                                && self.mt_may_answer(now)
                                 && (for_us
                                     || self
                                         .mt_last_nodeinfo_reply
@@ -2664,14 +2717,14 @@ where
                                 self.mt_queue(info, now.wrapping_add(jitter));
                             }
                         }
-                        PortNum::Position if for_us && d.want_response => {
+                        PortNum::Position if for_us && d.want_response && self.mt_may_answer(now) => {
                             if let Some(p) =
                                 self.meshtastic.create_own_position_packet(packet.from, packet.id, packet.channel)
                             {
                                 self.mt_queue(p, now.wrapping_add(400));
                             }
                         }
-                        PortNum::Telemetry if for_us && d.want_response => {
+                        PortNum::Telemetry if for_us && d.want_response && self.mt_may_answer(now) => {
                             self.refresh_mt_metrics(now);
                             if let Some(t) =
                                 self.meshtastic.create_telemetry_packet(packet.from, packet.id)
@@ -2682,7 +2735,7 @@ where
                         PortNum::Traceroute => {
                             // Every node on the path records itself and the
                             // SNR it heard, in both directions.
-                            if for_us && d.request_id == 0 {
+                            if for_us && d.request_id == 0 && self.mt_may_answer(now) {
                                 if let Some(r) = self.meshtastic.create_traceroute_reply(&packet) {
                                     self.mt_queue(r, now.wrapping_add(300));
                                     log::info!("[MT] traceroute from !{:08x} answered", packet.from);
@@ -2951,7 +3004,7 @@ where
         if self.meshcore.channels_dirty {
             nvs::set_blob(NVS_KEY_MC_CHANNELS, &self.meshcore.channels_blob());
         }
-        if self.meshcore.contacts_dirty_at.is_some() {
+        if self.meshcore.contacts_unsaved() {
             self.save_mc_contacts();
         }
         if self.meshcore.advert_blobs_dirty_at.is_some() {
@@ -3455,7 +3508,11 @@ fn init_watchdog() {
             idle_core_mask: 0,
             trigger_panic: true,
         };
-        esp_idf_sys::esp_task_wdt_init(&config);
+        // ESP-IDF has started it already, without the restart: a hung
+        // board would only have written a message.
+        if esp_idf_sys::esp_task_wdt_reconfigure(&config) != 0 {
+            esp_idf_sys::esp_task_wdt_init(&config);
+        }
         esp_idf_sys::esp_task_wdt_add(core::ptr::null_mut());
     }
 }
@@ -3971,6 +4028,8 @@ fn run_lunarcore() -> ! {
                 lunarcore.ble.set_profile(&name, false);
             }
         }
+        lunarcore.apply_pin_policy();
+        lunarcore.ble.service_security(now);
         while let Some(ev) = lunarcore.ble.poll_control_event() {
             if let ble::BleEvent::PasskeyDisplay { pin, .. } = ev {
                 lunarcore.show_pin(pin);
@@ -3980,10 +4039,10 @@ fn run_lunarcore() -> ! {
                     lunarcore.rnode.indicate_bt_pin(pin);
                 }
             } else if let ble::BleEvent::EncryptionChanged { encrypted: true, .. } = ev {
-                if lunarcore.ble.is_rnode_profile() {
+                if core::mem::take(&mut lunarcore.bt_pin_shown) {
                     lunarcore.ui_note = Some((
                         "Bluetooth".try_into().unwrap_or_default(),
-                        "Paired. Reticulum apps can connect now.".try_into().unwrap_or_default(),
+                        "Paired. Apps on that device can connect now.".try_into().unwrap_or_default(),
                         4_000,
                     ));
                 }
@@ -4118,7 +4177,7 @@ fn run_lunarcore() -> ! {
         // different app says hello, not on a timer. Only the AT console
         // lapses, so logs come back after you stop typing.
         {
-            let ble_now = lunarcore.ble.connection_count();
+            let ble_now = lunarcore.ble.client_count();
             if lunarcore.serial_protocol == Protocol::AtCommand
                 && (now.wrapping_sub(lunarcore.last_serial_rx) as i32) > 30_000
             {

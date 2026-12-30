@@ -94,7 +94,7 @@ fn get_blob_from(handle: esp_idf_sys::nvs_handle_t, key: &str) -> Option<Vec<u8>
     unsafe {
         let mut len: usize = 0;
         let err = esp_idf_sys::nvs_get_blob(handle, k.as_ptr() as *const _, core::ptr::null_mut(), &mut len);
-        if err != esp_idf_sys::ESP_OK || len == 0 || len > 64 * 1024 {
+        if err != esp_idf_sys::ESP_OK || len == 0 || len > 128 * 1024 {
             esp_idf_sys::nvs_close(handle);
             return None;
         }

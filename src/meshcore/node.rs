@@ -30,12 +30,13 @@ pub const MAX_FRAME_SIZE: usize = 176;
 pub const MAX_CONTACTS: usize = 350;
 pub const MAX_ANON_CONTACTS: usize = 8;
 pub const MAX_GROUP_CHANNELS: usize = 16;
-pub const OFFLINE_QUEUE_SIZE: usize = 32;
+/// As MeshCore's own firmware for this board. A sender gets an ACK even
+/// when this is full, so it should not fill up while the phone is away.
+pub const OFFLINE_QUEUE_SIZE: usize = 256;
 pub const MAX_OUTBOUND: usize = 16;
 const MAX_PACKET_HASHES: usize = 160;
 const EXPECTED_ACK_TABLE_SIZE: usize = 8;
 const ADVERT_PATH_TABLE_SIZE: usize = 16;
-const MAX_SEARCH_RESULTS: usize = 8;
 const MAX_OUT_FRAMES: usize = 400;
 const ADVERT_BLOB_CACHE: usize = 24;
 
@@ -69,6 +70,9 @@ const FLOOD_SEND_TIMEOUT_FACTOR: u32 = 16;
 const DIRECT_SEND_PERHOP_FACTOR: u32 = 6;
 const DIRECT_SEND_PERHOP_EXTRA_MILLIS: u32 = 250;
 pub const LAZY_CONTACTS_WRITE_DELAY: u32 = 5000;
+/// A known contact advertising again changes little more than a time stamp.
+/// Writing the whole list for each would wear out the flash.
+pub const STALE_CONTACTS_WRITE_DELAY: u32 = 15 * 60 * 1000;
 
 pub const PUBLIC_GROUP_PSK: &str = "izOH6cXN6mrJ5e26oRXNcg==";
 
@@ -137,7 +141,12 @@ impl LocalIdentity {
         if pub_key[0] == 0x00 || pub_key[0] == 0xFF {
             return None;
         }
-        Some(Self { pub_key, prv_key: *prv })
+        // A damaged key would sign adverts that nobody accepts.
+        let id = Self { pub_key, prv_key: *prv };
+        if !Ed25519::verify(&pub_key, b"igigi", &crate::crypto::ed25519::Signature(id.sign(b"igigi"))) {
+            return None;
+        }
+        Some(id)
     }
 
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
@@ -323,7 +332,9 @@ impl Prefs {
             multi_acks: 0,
             client_repeat: 0,
             path_hash_mode: 0,
-            autoadd_config: AUTO_ADD_OVERWRITE_OLDEST,
+            // Like MeshCore: a full list stays as it is. Overwriting would let
+            // anyone in range push out real contacts with made-up ones.
+            autoadd_config: 0,
             autoadd_max_hops: 0,
             ble_pin: 0,
             rx_delay_base_milli: 0,
@@ -525,7 +536,8 @@ pub struct MeshCore {
     pub radio_dirty: bool,
     pub prefs_dirty: bool,
     pub channels_dirty: bool,
-    pub contacts_dirty_at: Option<u32>,
+    contacts_dirty_at: Option<u32>,
+    contacts_stale_at: Option<u32>,
     pub reboot_requested: bool,
     pub factory_reset_requested: bool,
     pub identity_dirty: bool,
@@ -620,6 +632,7 @@ impl MeshCore {
             prefs_dirty: false,
             channels_dirty: false,
             contacts_dirty_at: None,
+            contacts_stale_at: None,
             reboot_requested: false,
             factory_reset_requested: false,
             identity_dirty: false,
@@ -767,7 +780,24 @@ impl MeshCore {
     }
 
     pub(super) fn mark_contacts_dirty(&mut self) {
-        self.contacts_dirty_at = Some(self.now_ms);
+        // The first change counts, so a steady stream cannot postpone saving.
+        self.contacts_dirty_at.get_or_insert(self.now_ms);
+    }
+
+    /// Is it time to write the contact list to flash?
+    pub fn contacts_save_due(&self, now: u32) -> bool {
+        let due = |at: Option<u32>, wait: u32| at.is_some_and(|t| now.wrapping_sub(t) > wait);
+        due(self.contacts_dirty_at, LAZY_CONTACTS_WRITE_DELAY)
+            || due(self.contacts_stale_at, STALE_CONTACTS_WRITE_DELAY)
+    }
+
+    pub fn contacts_unsaved(&self) -> bool {
+        self.contacts_dirty_at.is_some() || self.contacts_stale_at.is_some()
+    }
+
+    pub fn contacts_saved(&mut self) {
+        self.contacts_dirty_at = None;
+        self.contacts_stale_at = None;
     }
 
     // ------------------------------------------------------------------
@@ -966,7 +996,7 @@ impl MeshCore {
             self.contacts.push(Contact::empty());
             return Some(self.contacts.len() - 1);
         }
-        if self.num_contacts() < MAX_CONTACTS {
+        if self.num_contacts() < MAX_CONTACTS && self.contacts.len() < MAX_CONTACTS + MAX_ANON_CONTACTS {
             self.contacts.push(Contact::empty());
             return Some(self.contacts.len() - 1);
         }
@@ -1753,6 +1783,10 @@ impl MeshCore {
         if pkt.do_not_retransmit {
             return;
         }
+        // One byte is added; anything that long is no ACK anyway.
+        if pkt.payload_len >= MAX_PACKET_PAYLOAD {
+            return;
+        }
         let mut extra = self.prefs.multi_acks;
         while extra > 0 {
             let mut a1 = Self::create_multi_ack(pkt.payload(), extra);
@@ -2032,8 +2066,9 @@ impl MeshCore {
             .enumerate()
             .filter(|(_, c)| c.pub_key[0] == src_hash && c.pub_key.iter().any(|&b| b != 0))
             .map(|(i, _)| i)
-            .take(MAX_SEARCH_RESULTS)
             .collect();
+        // All of them: a limit would let strangers with the same first key
+        // byte hide a friend. The secrets are cached.
         for idx in candidates {
             let secret = self.contact_secret(idx);
             let mut data = [0u8; MAX_PACKET_PAYLOAD + 1];
@@ -2427,6 +2462,9 @@ impl MeshCore {
         }
         let flags = app_data[0];
         let typ = flags & 0x0F;
+        if typ == ADV_TYPE_NONE {
+            return; // such entries are not counted, so they would pile up
+        }
         let mut i = 1;
         let (mut lat, mut lon) = (0i32, 0i32);
         let has_loc = flags & ADV_LATLON_MASK != 0;
@@ -2459,6 +2497,11 @@ impl MeshCore {
                 self.contacts.remove(e);
                 existing = None;
             }
+        }
+
+        // A key that gives everybody the same shared secret protects nothing.
+        if existing.is_none() && self.ident.shared_secret(pub_key) == [0; 32] {
+            return;
         }
 
         let now = self.rtc_now();
@@ -2506,7 +2549,11 @@ impl MeshCore {
         // Upstream reports auto-added contacts with PUSH_CODE_ADVERT (the app
         // then re-syncs its contact list); NEW_ADVERT is for manual-add mode.
         self.on_discovered_contact(&c, false, pkt);
-        self.mark_contacts_dirty();
+        if is_new {
+            self.mark_contacts_dirty();
+        } else {
+            self.contacts_stale_at.get_or_insert(self.now_ms);
+        }
         // A person's board we did not know, in direct range: it may have come
         // up after our own advert. Without us as a contact it cannot read our
         // messages, so introduce ourselves, once per new contact.

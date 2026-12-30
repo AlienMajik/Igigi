@@ -329,13 +329,7 @@ impl<'a> ProtobufDecoder<'a> {
                 result
             }
             WIRE_TYPE_LENGTH_DELIMITED => {
-                let len = self.read_varint()? as usize;
-                if self.pos + len > self.data.len() {
-                    return None;
-                }
-                let result = &self.data[self.pos..self.pos + len];
-                self.pos += len;
-                result
+                self.read_bytes()?
             }
             WIRE_TYPE_32BIT => {
                 if self.pos + 4 > self.data.len() {
@@ -353,12 +347,13 @@ impl<'a> ProtobufDecoder<'a> {
 
 
     pub fn read_bytes(&mut self) -> Option<&'a [u8]> {
-        let len = self.read_varint()? as usize;
-        if self.pos + len > self.data.len() {
-            return None;
-        }
-        let result = &self.data[self.pos..self.pos + len];
-        self.pos += len;
+        // The length comes from a stranger. `pos + len` can wrap around on
+        // this 32-bit chip and pass a plain comparison: up to v1.7.0 one
+        // such packet restarted the board.
+        let len = usize::try_from(self.read_varint()?).ok()?;
+        let end = self.pos.checked_add(len)?;
+        let result = self.data.get(self.pos..end)?;
+        self.pos = end;
         Some(result)
     }
 

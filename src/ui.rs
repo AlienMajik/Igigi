@@ -199,7 +199,7 @@ pub enum UiAction {
     SwitchMode(Mode),
     /// Send an advert / announce / node-info for the current mode.
     Announce,
-    /// Show a Bluetooth pairing PIN (Reticulum mode).
+    /// Show a Bluetooth pairing PIN.
     PairBluetooth,
     /// Open the list of canned messages (the main loop knows them).
     QuickMessages,

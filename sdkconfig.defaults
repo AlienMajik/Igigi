@@ -29,9 +29,14 @@ CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=8192
 # Pairing: keep bonds in flash (the RNode personality requires bonding).
 CONFIG_BT_NIMBLE_NVS_PERSIST=y
 CONFIG_BT_NIMBLE_SECURITY_ENABLE=y
-CONFIG_BT_NIMBLE_SM_LEGACY=y
+# Legacy pairing lets a listener work out the keys. Everything since
+# Bluetooth 4.2 can do better.
+CONFIG_BT_NIMBLE_SM_LEGACY=n
 CONFIG_BT_NIMBLE_SM_SC=y
-CONFIG_BT_NIMBLE_MAX_BONDS=4
+CONFIG_BT_NIMBLE_MAX_BONDS=6
+# Up to four subscriptions per paired device. When this table is full NimBLE
+# silently forgets the oldest paired device, so it must never fill up first.
+CONFIG_BT_NIMBLE_MAX_CCCDS=24
 
 CONFIG_ESP_TASK_WDT_EN=y
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=30

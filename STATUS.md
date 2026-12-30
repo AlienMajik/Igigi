@@ -1,6 +1,74 @@
 # Igigi (formerly LunarCore) — Working State & TODO
 
-Snapshot: 2026-12-29. Firmware **v1.7.0**, runs on Heltec WiFi LoRa 32 **V4**.
+Snapshot: 2026-12-29. Firmware **v1.7.1**, runs on Heltec WiFi LoRa 32 **V4**.
+
+## v1.7.1 — PIN pairing in every mode, random numbers (2026-12-29)
+
+- **Bluetooth was open** in Meshtastic and MeshCore mode. Every read, write and
+  notification now needs `BleConnection::trusted`: encrypted *and* authenticated.
+  "Just works" pairing encrypts without a PIN, so it is refused (0x105). Only
+  exception: Meshtastic's own NO_PIN setting, for the Meshtastic service only.
+- **Random numbers were not random.** `rng.rs` read 0x60035110; WDEV_RND_REG is
+  0x6003507C. Values repeated. Affected: first Meshtastic packet id after a
+  restart (repeats look like duplicates to neighbours and reuse the AES-CTR nonce),
+  remote-admin session key, all timing jitter. Not affected: node, Meshtastic and
+  MeshCore private keys (made with `esp_fill_random`). Now always
+  `esp_fill_random`; `AT+RNG` shows it.
+- **Bond table.** 8 CCCD slots for 4 bonds: the third or fourth phone silently
+  pushed out the oldest. Now 6 bonds, 24 CCCDs. PIN-less pairings are not stored.
+- NimBLE keeps one key set per phone; `store_read/write/delete` in `ble.rs`
+  keep separate ones for "Igigi" (address type | 0x80) and "RNode" (plain, as
+  before v1.7.1).
+- Test: `examples/ble_probe.rs` on a spare board plus `tools/onair/ble_pairing.py`.
+  Back up the probe board's NVS first and write it back afterwards.
+- Verified: no pairing, PIN-less pairing and wrong PIN get nothing in all three
+  modes; right PIN, returning device, both identities, fixed PIN, NO_PIN and the
+  60 s limit work. DMs 4 of 4, MeshCore dead route, `apptest.sh` ALL PASS on
+  both boards. Host tests 196 + 7 + 5 + 10.
+- With a USB Bluetooth adapter (CSR, Bluetooth 4.0) as the phone, `tools/onair/ble_pc.py`:
+  pairs, reconnects, Meshtastic CLI, MeshCore library, and `rns_pair.sh "ble://RNode 5651" PORT`
+  9 of 9.
+- Reticulum over USB: SF8 and SF11/CR8 (1000-byte transfer) 9 of 9 each, reconnect after a vanished host.
+- Not tested: phone apps with PIN pairing.
+
+### Security review (2026-12-29)
+
+Fixed, radio:
+- **One Meshtastic packet restarted the board** (`read_bytes`: `pos + len` wrapped on 32 bits).
+  No key needed on a private channel either: channel encryption has no integrity check.
+  Host tests are 64-bit and cannot show it; it was reproduced and rechecked on a 32-bit target.
+- A NodeInfo could replace or erase a known public key, so direct messages went to a stranger's key.
+  `learn_user` keeps the first; the app can remove the node.
+- Predictable packet ids let anyone suppress the board's own packets.
+- A message for a channel that does not exist went out on the primary one.
+- A direct message too long for the recipient's key could go out under the channel key; now refused.
+- Answers to strangers are limited (6, then one per 10 s). Senders 0 and 0xFFFFFFFF are dropped.
+- Node list over 64 KB was saved but not read back. Ignored and verified nodes are never pushed out.
+- MeshCore: type 0 adverts filled the memory; "overwrite oldest contact" was on by default (now off,
+  once, also on existing boards); an oversized ACK crashed a repeater with multi-ACK; eight contacts
+  with a friend's first key byte hid the friend; every repeated advert rewrote the list to flash;
+  keys giving an all-zero shared secret; damaged private keys on import; queue 32 -> 256.
+
+Fixed, Bluetooth: fixed PIN readable in about 20 tries; a stalled pairing blocked everyone
+(`components/ble_limits` raises NimBLE's limit); three strangers could hold all connections; claiming
+a phone's address deleted its pairing; legacy pairing off; no events or notifications for unpaired
+devices; PIN no longer in the log.
+
+Fixed, other: watchdog did not restart a hung board; second wrong register address (hardware serial);
+entropy source on while the identity is made; CI actions pinned, tool downloads checked.
+
+Known and left:
+- No flash encryption or secure boot: the board in hand gives up its keys. Both are permanent and
+  would stop people from flashing their own build.
+- MeshCore: 2-byte MAC, ECB, no replay window for plain messages, key export to paired apps; no
+  airtime budget. The first four are the protocol or stock behaviour.
+- Meshtastic: ACKs can be forged, the clock can be set by others until an app sets it, stored MQTT
+  password is readable by an authorised remote admin, XEdDSA signatures are not checked.
+- A stranger can still get in the way of Bluetooth by reconnecting all the time.
+- ESP-IDF is 5.2.1; 5.2.8 exists. CVE-2026-113781 (BLE Mesh) does not apply. The Apache NimBLE
+  CVEs fixed in 1.9.0 (CVE-2025-62235, -52435, -53470, -53477) are not yet checked against
+  Espressif's copy. Worth doing as its own step with a full retest.
+- `session.rs`, `onion.rs` and friends from LunarCore are compiled but nothing calls them.
 
 ## v1.7.0 — Meshtastic 2.8.4 settings and modules, lost messages (2026-12-29)
 

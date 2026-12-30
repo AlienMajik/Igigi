@@ -662,3 +662,87 @@ fn a_newer_attempt_replaces_the_waiting_flood() {
     s.run(t + 5_000);
     assert_eq!(s.a.stats.route_fallbacks, 1);
 }
+
+// ---- security audit, v1.7.1 ----
+
+fn stranger(i: u32) -> LocalIdentity {
+    let mut seed = [0x5A; 32];
+    seed[..4].copy_from_slice(&i.to_le_bytes());
+    LocalIdentity::from_seed(&seed)
+}
+
+/// A signed advert as it arrives over the air.
+fn advert_from(id: &LocalIdentity, ts: u32, app: &[u8]) -> Vec<u8> {
+    let mut msg = id.pub_key.to_vec();
+    msg.extend_from_slice(&ts.to_le_bytes());
+    msg.extend_from_slice(app);
+    let sig = id.sign(&msg);
+    let mut body = id.pub_key.to_vec();
+    body.extend_from_slice(&ts.to_le_bytes());
+    body.extend_from_slice(&sig);
+    body.extend_from_slice(app);
+    let mut p = Packet::new(TYPE_ADVERT);
+    p.set_route_type(ROUTE_FLOOD);
+    assert!(p.set_payload(&body));
+    let mut raw = [0u8; MAX_TRANS_UNIT];
+    let n = p.write_to(&mut raw);
+    raw[..n].to_vec()
+}
+
+#[test]
+fn strangers_cannot_fill_memory_or_push_out_contacts() {
+    let mut n = MeshCore::new(LocalIdentity::from_seed(&seed_a()), rng);
+    let friend = stranger(0);
+    n.on_radio_rx(&advert_from(&friend, 1000, b"\x81friend"), 40, -50, 10);
+    assert_eq!(n.contacts.len(), 1);
+    for i in 1..30 {
+        n.on_radio_rx(&advert_from(&stranger(i), 1000, b"\x80x"), 40, -50, 10 + i);
+    }
+    assert_eq!(n.contacts.len(), 1, "type 0 is not a contact");
+    for i in 100..100 + MAX_CONTACTS as u32 + 20 {
+        n.on_radio_rx(&advert_from(&stranger(i), 1000, b"\x81x"), 40, -50, 1000 + i);
+    }
+    assert_eq!(n.contacts.len(), MAX_CONTACTS);
+    assert!(n.find_contact(&friend.pub_key).is_some());
+}
+
+#[test]
+fn oversized_ack_does_not_crash_a_repeater() {
+    let mut n = MeshCore::new(LocalIdentity::from_seed(&seed_a()), rng);
+    n.prefs.client_repeat = 1;
+    n.prefs.multi_acks = 2;
+    for len in [4, MAX_PACKET_PAYLOAD - 1, MAX_PACKET_PAYLOAD] {
+        let mut p = Packet::new(TYPE_ACK);
+        p.set_route_type(ROUTE_DIRECT);
+        p.set_path_hash_size_and_count(1, 1);
+        p.path[0] = n.ident.pub_key[0];
+        assert!(p.set_payload(&vec![len as u8; len]));
+        let mut raw = [0u8; MAX_TRANS_UNIT];
+        let l = p.write_to(&mut raw);
+        n.on_radio_rx(&raw[..l], 40, -50, len as u32);
+    }
+}
+
+#[test]
+fn damaged_private_keys_are_refused() {
+    assert!(LocalIdentity::from_expanded(&[0; 64]).is_none());
+    let mut k = stranger(1).prv_key;
+    assert!(LocalIdentity::from_expanded(&k).is_some());
+    k[0] |= 1;
+    assert!(LocalIdentity::from_expanded(&k).is_none());
+}
+
+#[test]
+fn repeated_adverts_do_not_wear_out_the_flash() {
+    let mut n = MeshCore::new(LocalIdentity::from_seed(&seed_a()), rng);
+    let id = stranger(7);
+    n.on_radio_rx(&advert_from(&id, 1000, b"\x81x"), 40, -50, 1000);
+    assert!(n.contacts_save_due(7000));
+    n.contacts_saved();
+    for i in 1..100u32 {
+        n.on_radio_rx(&advert_from(&id, 1000 + i, b"\x81x"), 40, -50, 7000 + i * 6000);
+        assert!(!n.contacts_save_due(7000 + i * 6000));
+    }
+    assert!(n.contacts_unsaved());
+    assert!(n.contacts_save_due(13_000 + STALE_CONTACTS_WRITE_DELAY + 1));
+}

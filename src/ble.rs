@@ -117,7 +117,13 @@ pub struct BleConnection {
     nus_tx_notify: bool,
     mesh_from_radio_notify: bool,
     mesh_from_num_notify: bool,
-    encrypted: bool,
+    /// Paired with the PIN: encrypted and authenticated.
+    trusted: bool,
+    /// A PIN is on the screen for this one.
+    pin_shown: bool,
+    /// The app was asked to pair.
+    asked: bool,
+    since_ms: Option<u32>,
 }
 
 impl BleConnection {
@@ -130,8 +136,19 @@ impl BleConnection {
             nus_tx_notify: false,
             mesh_from_radio_notify: false,
             mesh_from_num_notify: false,
-            encrypted: false,
+            trusted: false,
+            pin_shown: false,
+            asked: false,
+            since_ms: None,
         }
+    }
+
+    /// Nothing is accepted from, or sent to, a device that has not paired
+    /// with the PIN. The one exception is the owner choosing "no PIN" for
+    /// the Meshtastic service; the UART service (MeshCore, Reticulum and
+    /// the AT console) is never open.
+    pub fn allows(&self, service: ServiceType) -> bool {
+        self.trusted || (service == ServiceType::Meshtastic && MESH_OPEN.load(Ordering::SeqCst))
     }
 
     pub fn is_subscribed(&self) -> bool {
@@ -147,6 +164,13 @@ impl BleConnection {
     }
 }
 
+const ASK_PAIRING_MS: u32 = 1_500;
+const UNPAIRED_LIMIT_MS: u32 = 20_000;
+/// Time to type a PIN.
+const PIN_LIMIT_MS: u32 = 60_000;
+/// With every connection taken, an unpaired one gives way after this.
+const FULL_LIMIT_MS: u32 = 5_000;
+
 static BLE_STATE: Mutex<RefCell<Option<BleState>>> = Mutex::new(RefCell::new(None));
 static EVENT_QUEUE: Mutex<RefCell<Deque<BleEvent, 24>>> = Mutex::new(RefCell::new(Deque::new()));
 static ADVERTISING: AtomicBool = AtomicBool::new(false);
@@ -155,6 +179,25 @@ static CONNECTION_COUNT: AtomicU16 = AtomicU16::new(0);
 /// Advertising as an RNode (Reticulum mode): NUS in the advertisement,
 /// own static address, PIN pairing with bonding.
 static RNODE_PROFILE: AtomicBool = AtomicBool::new(false);
+/// The owner allowed Meshtastic apps without a PIN.
+/// PINs shown since the last pairing that worked. Every wrong try tells the
+/// other side whether one more digit bit was right, so a PIN that stays the
+/// same must not be tried often.
+static PIN_TRIES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// After this many a fixed PIN is replaced by random ones ...
+const FIXED_PIN_TRIES: u32 = 3;
+/// ... and after this many nobody can pair until the owner opens pairing.
+const MAX_PIN_TRIES: u32 = 10;
+
+fn choose_pin() -> u32 {
+    match FIXED_PIN.load(Ordering::SeqCst) {
+        p if p != 0 && PIN_TRIES.load(Ordering::SeqCst) < FIXED_PIN_TRIES => p,
+        _ => 100_000 + crate::rng::random_u32() % 900_000,
+    }
+}
+static MESH_OPEN: AtomicBool = AtomicBool::new(false);
+/// PIN chosen by the owner; 0 = a new random one for every pairing.
+static FIXED_PIN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// PIN for the pairing in progress or about to start; 0 = pick a new one.
 static PAIRING_PIN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 /// The RNode personality's static random address was accepted by the stack.
@@ -230,7 +273,7 @@ impl BleState {
         self.connections
             .iter()
             .flatten()
-            .any(|c| c.service == ServiceType::Meshtastic)
+            .any(|c| c.service == ServiceType::Meshtastic && c.allows(ServiceType::Meshtastic))
     }
 }
 
@@ -272,7 +315,7 @@ impl BleManager {
         ble_hs_cfg.reset_cb = Some(on_reset);
         // Bonds are kept in flash (CONFIG_BT_NIMBLE_NVS_PERSIST).
         ble_hs_cfg.store_status_cb = Some(ble_store_util_status_rr);
-        nimble_glue::remember_default_security();
+        nimble_glue::apply_security();
 
         // Standard GAP + GATT services (device name, appearance, service-changed).
         ::log::info!("[BLE] gap/gatt svc init...");
@@ -338,13 +381,12 @@ impl BleManager {
             let n = name.as_bytes().len().min(31);
             buf[..n].copy_from_slice(&name.as_bytes()[..n]);
             let _ = esp_idf_sys::ble_svc_gap_device_name_set(buf.as_ptr() as *const core::ffi::c_char);
-            nimble_glue::apply_security(rnode);
             if ADVERTISING.load(Ordering::SeqCst) {
                 let _ = esp_idf_sys::ble_gap_adv_stop();
                 ADVERTISING.store(false, Ordering::SeqCst);
             }
         }
-        ::log::info!("[BLE] identity '{}' ({})", name, if rnode { "RNode, PIN pairing" } else { "standard" });
+        ::log::info!("[BLE] identity '{}' ({})", name, if rnode { "RNode" } else { "standard" });
     }
 
     pub fn is_rnode_profile(&self) -> bool {
@@ -353,16 +395,94 @@ impl BleManager {
 
     /// Open a pairing: choose the PIN the next phone must enter.
     pub fn begin_pairing(&self) -> u32 {
-        let pin = 100_000 + crate::rng::random_u32() % 900_000;
+        PIN_TRIES.store(0, Ordering::SeqCst);
+        let pin = choose_pin();
         PAIRING_PIN.store(pin, Ordering::SeqCst);
         pin
     }
 
-    /// Forget every bonded phone or computer.
+    /// `fixed_pin` 0 = random. `mesh_open` lets Meshtastic apps in without.
+    pub fn set_pin_policy(&self, fixed_pin: u32, mesh_open: bool) {
+        if FIXED_PIN.swap(fixed_pin, Ordering::SeqCst) != fixed_pin {
+            PAIRING_PIN.store(0, Ordering::SeqCst);
+            PIN_TRIES.store(0, Ordering::SeqCst);
+        }
+        MESH_OPEN.store(mesh_open, Ordering::SeqCst);
+    }
+
+    /// Ask newly connected devices to pair, and drop those that do not, so
+    /// strangers cannot occupy the few connections there are. A device that
+    /// is already paired just switches encryption on.
+    pub fn service_security(&self, now: u32) {
+        let (mut ask, mut drop): (Vec<u16, MAX_CONNECTIONS>, Vec<u16, MAX_CONNECTIONS>) = (Vec::new(), Vec::new());
+        critical_section::with(|cs| {
+            if let Some(state) = BLE_STATE.borrow(cs).borrow_mut().as_mut() {
+                // Keep a way in for paired devices: all taken means the
+                // oldest unpaired one leaves, those typing a PIN last.
+                if state.connections.iter().all(|c| c.is_some()) {
+                    let out = state
+                        .connections
+                        .iter_mut()
+                        .flatten()
+                        .filter(|c| !c.trusted && !c.allows(c.service))
+                        .filter(|c| c.since_ms.is_some_and(|t| now.wrapping_sub(t) > FULL_LIMIT_MS))
+                        .max_by_key(|c| (!c.pin_shown, now.wrapping_sub(c.since_ms.unwrap_or(now))));
+                    if let Some(c) = out {
+                        let _ = drop.push(c.handle);
+                        c.since_ms = Some(now);
+                    }
+                }
+                for c in state.connections.iter_mut().flatten() {
+                    let age = now.wrapping_sub(*c.since_ms.get_or_insert(now));
+                    if c.trusted || c.allows(c.service) {
+                        continue;
+                    }
+                    if age > if c.pin_shown { PIN_LIMIT_MS } else { UNPAIRED_LIMIT_MS } {
+                        let _ = drop.push(c.handle);
+                        c.since_ms = Some(now);
+                    } else if !c.asked && age > ASK_PAIRING_MS {
+                        // Not at once: a phone that is pairing already
+                        // should not be interrupted.
+                        c.asked = true;
+                        let _ = ask.push(c.handle);
+                    }
+                }
+            }
+        });
+        for h in ask {
+            #[cfg(target_arch = "xtensa")]
+            unsafe {
+                let rc = esp_idf_sys::ble_gap_security_initiate(h);
+                ::log::info!("[BLE] asking for pairing (handle {}, rc {})", h, rc);
+            }
+            #[cfg(not(target_arch = "xtensa"))]
+            let _ = h;
+        }
+        for h in drop {
+            ::log::info!("[BLE] not paired in time: disconnecting (handle {})", h);
+            let _ = self.disconnect(h);
+        }
+    }
+
+    fn disconnect_all(&self) {
+        let mut all: Vec<u16, MAX_CONNECTIONS> = Vec::new();
+        critical_section::with(|cs| {
+            if let Some(state) = BLE_STATE.borrow(cs).borrow().as_ref() {
+                all.extend(state.connections.iter().flatten().map(|c| c.handle));
+            }
+        });
+        for h in all {
+            let _ = self.disconnect(h);
+        }
+    }
+
+    /// Forget every bonded phone or computer, and end their connections.
     pub fn unpair_all(&self) -> bool {
         #[cfg(target_arch = "xtensa")]
         unsafe {
-            return esp_idf_sys::ble_store_clear() == 0;
+            let ok = esp_idf_sys::ble_store_clear() == 0;
+            self.disconnect_all();
+            return ok;
         }
         #[cfg(not(target_arch = "xtensa"))]
         false
@@ -515,6 +635,20 @@ impl BleManager {
         CONNECTION_COUNT.load(Ordering::SeqCst)
     }
 
+    /// Connections of apps that are allowed in and have used a service.
+    /// Strangers do not count.
+    pub fn client_count(&self) -> u16 {
+        critical_section::with(|cs| {
+            BLE_STATE.borrow(cs).borrow().as_ref().map_or(0, |s| {
+                s.connections
+                    .iter()
+                    .flatten()
+                    .filter(|c| c.service != ServiceType::Unknown && c.allows(c.service))
+                    .count() as u16
+            })
+        })
+    }
+
     pub fn has_meshtastic_client(&self) -> bool {
         if !self.initialized {
             return false;
@@ -539,7 +673,7 @@ impl BleManager {
         critical_section::with(|cs| {
             if let Some(state) = BLE_STATE.borrow(cs).borrow().as_ref() {
                 for conn in state.connections.iter().flatten() {
-                    if conn.service == ServiceType::Nus && conn.nus_tx_notify {
+                    if conn.service == ServiceType::Nus && conn.nus_tx_notify && conn.trusted {
                         let _ = targets.push((conn.handle, conn.max_payload()));
                     }
                 }
@@ -575,7 +709,7 @@ impl BleManager {
                     .connections
                     .iter()
                     .flatten()
-                    .find(|c| c.handle == conn_handle && c.nus_tx_notify)
+                    .find(|c| c.handle == conn_handle && c.nus_tx_notify && c.trusted)
                     .map(|c| c.max_payload())
             })
         });
@@ -601,7 +735,7 @@ impl BleManager {
                     .connections
                     .iter()
                     .flatten()
-                    .find(|c| c.handle == conn_handle && c.nus_tx_notify)
+                    .find(|c| c.handle == conn_handle && c.nus_tx_notify && c.trusted)
                     .map(|c| c.max_payload())
             })
         })
@@ -680,7 +814,7 @@ impl BleManager {
         critical_section::with(|cs| {
             if let Some(state) = BLE_STATE.borrow(cs).borrow().as_ref() {
                 for conn in state.connections.iter().flatten() {
-                    if conn.mesh_from_num_notify {
+                    if conn.mesh_from_num_notify && conn.allows(ServiceType::Meshtastic) {
                         let _ = targets.push(conn.handle);
                     }
                 }
@@ -938,48 +1072,135 @@ mod nimble_glue {
 
     pub unsafe fn store_init() {
         ble_store_config_init();
-    }
-
-    /// Security settings as the stack started with them: (io capability,
-    /// bonding, MITM, our key distribution, their key distribution, SC).
-    static mut DEFAULT_SM: (u8, u8, u8, u8, u8, u8) = (3, 0, 0, 0, 0, 1);
-
-    pub unsafe fn remember_default_security() {
-        let cfg = &*core::ptr::addr_of!(ble_hs_cfg);
-        let d = (
-            cfg.sm_io_cap,
-            cfg.sm_bonding() as u8,
-            cfg.sm_mitm() as u8,
-            cfg.sm_our_key_dist,
-            cfg.sm_their_key_dist,
-            cfg.sm_sc() as u8,
-        );
-        core::ptr::addr_of_mut!(DEFAULT_SM).write(d);
-    }
-
-    /// RNode personality: the device shows a PIN, the phone types it, and
-    /// the keys are stored (LE Secure Connections, MITM protection,
-    /// bonding) -- as RNode firmware does. Otherwise the stack's defaults,
-    /// exactly as before this personality existed.
-    pub unsafe fn apply_security(rnode: bool) {
         let cfg = &mut *core::ptr::addr_of_mut!(ble_hs_cfg);
-        if rnode {
-            cfg.sm_io_cap = BLE_HS_IO_DISPLAY_ONLY as u8;
-            cfg.set_sm_bonding(1);
-            cfg.set_sm_mitm(1);
-            cfg.set_sm_sc(1);
-            let keys = (BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID) as u8;
-            cfg.sm_our_key_dist = keys;
-            cfg.sm_their_key_dist = keys;
-        } else {
-            let d = core::ptr::addr_of!(DEFAULT_SM).read();
-            cfg.sm_io_cap = d.0;
-            cfg.set_sm_bonding(d.1 as _);
-            cfg.set_sm_mitm(d.2 as _);
-            cfg.sm_our_key_dist = d.3;
-            cfg.sm_their_key_dist = d.4;
-            cfg.set_sm_sc(d.5 as _);
+        STORE_READ = cfg.store_read_cb;
+        STORE_WRITE = cfg.store_write_cb;
+        STORE_DELETE = cfg.store_delete_cb;
+        cfg.store_read_cb = Some(store_read);
+        cfg.store_write_cb = Some(store_write);
+        cfg.store_delete_cb = Some(store_delete);
+    }
+
+    // A phone sees "RNode XXXX" and "Igigi XXXX" as two devices and pairs
+    // with each, but NimBLE keeps one set of keys per phone, so the second
+    // pairing would break the first. Keys made as "Igigi" are therefore
+    // stored under a marked address type. Unmarked ones belong to the RNode,
+    // which is what all pairings made before v1.7.1 are.
+    static mut STORE_READ: ble_store_read_fn = None;
+    static mut STORE_WRITE: ble_store_write_fn = None;
+    static mut STORE_DELETE: ble_store_delete_fn = None;
+    const IGIGI_KEYS: u8 = 0x80;
+    /// Deleting must not fall through to the other identity's keys.
+    static THIS_IDENTITY_ONLY: AtomicBool = AtomicBool::new(false);
+
+    fn is_keys(obj_type: core::ffi::c_int) -> bool {
+        obj_type as u32 == BLE_STORE_OBJ_TYPE_OUR_SEC || obj_type as u32 == BLE_STORE_OBJ_TYPE_PEER_SEC
+    }
+
+    fn mark() -> u8 {
+        if RNODE_PROFILE.load(Ordering::SeqCst) { 0 } else { IGIGI_KEYS }
+    }
+
+    unsafe extern "C" fn store_read(
+        obj_type: core::ffi::c_int,
+        key: *const ble_store_key,
+        value: *mut ble_store_value,
+    ) -> core::ffi::c_int {
+        let Some(read) = STORE_READ else { return BLE_HS_ENOTSUP as core::ffi::c_int };
+        if !is_keys(obj_type) {
+            return read(obj_type, key, value);
         }
+        let mut k = *key;
+        // An empty address means "any": counting and listing see all keys.
+        let a = k.sec.peer_addr;
+        if a.type_ != 0 || a.val != [0; 6] {
+            k.sec.peer_addr.type_ |= mark();
+        }
+        let rc = read(obj_type, &k, value);
+        if rc == 0 {
+            (*value).sec.peer_addr.type_ &= !IGIGI_KEYS;
+        }
+        rc
+    }
+
+    unsafe extern "C" fn store_write(
+        obj_type: core::ffi::c_int,
+        value: *const ble_store_value,
+    ) -> core::ffi::c_int {
+        let Some(write) = STORE_WRITE else { return BLE_HS_ENOTSUP as core::ffi::c_int };
+        if !is_keys(obj_type) {
+            // Subscriptions and addresses are kept for paired devices only.
+            let peer = match obj_type as u32 {
+                BLE_STORE_OBJ_TYPE_CCCD => (*value).cccd.peer_addr,
+                BLE_STORE_OBJ_TYPE_PEER_ADDR => (*value).rpa_rec.peer_addr,
+                _ => return write(obj_type, value),
+            };
+            let mut k: ble_store_key = core::mem::zeroed();
+            k.sec.peer_addr = peer;
+            let mut found: ble_store_value = core::mem::zeroed();
+            if store_read(BLE_STORE_OBJ_TYPE_OUR_SEC as core::ffi::c_int, &k, &mut found) != 0 {
+                return 0;
+            }
+            return write(obj_type, value);
+        }
+        // Pairing without the PIN gives no access, so it is not remembered
+        // either: the oldest real pairing would have to make room for it.
+        if (*value).sec.authenticated() == 0 {
+            return 0;
+        }
+        let mut v = *value;
+        v.sec.peer_addr.type_ |= mark();
+        write(obj_type, &v)
+    }
+
+    unsafe extern "C" fn store_delete(
+        obj_type: core::ffi::c_int,
+        key: *const ble_store_key,
+    ) -> core::ffi::c_int {
+        let Some(delete) = STORE_DELETE else { return BLE_HS_ENOTSUP as core::ffi::c_int };
+        if !is_keys(obj_type) {
+            return delete(obj_type, key);
+        }
+        let mut k = *key;
+        k.sec.peer_addr.type_ |= mark();
+        let rc = delete(obj_type, &k);
+        if rc != BLE_HS_ENOENT as core::ffi::c_int || THIS_IDENTITY_ONLY.load(Ordering::SeqCst) {
+            return rc;
+        }
+        // Making room, or forgetting everything: the oldest entry may be
+        // the other kind.
+        k.sec.peer_addr.type_ ^= IGIGI_KEYS;
+        delete(obj_type, &k)
+    }
+
+    /// The board shows a PIN, the phone types it, and the keys are stored
+    /// (LE Secure Connections, MITM protection, bonding), in every mode.
+    pub unsafe fn apply_security() {
+        let cfg = &mut *core::ptr::addr_of_mut!(ble_hs_cfg);
+        cfg.sm_io_cap = BLE_HS_IO_DISPLAY_ONLY as u8;
+        cfg.set_sm_bonding(1);
+        cfg.set_sm_mitm(1);
+        cfg.set_sm_sc(1);
+        let keys = (BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID) as u8;
+        cfg.sm_our_key_dist = keys;
+        cfg.sm_their_key_dist = keys;
+    }
+
+    /// Checks every read and write. Refusing with this error is what makes
+    /// a phone show its pairing dialog and then try again.
+    const REFUSED: core::ffi::c_int = BLE_ATT_ERR_INSUFFICIENT_AUTHEN as core::ffi::c_int;
+
+    fn admit(conn_handle: u16, service: ServiceType) -> bool {
+        critical_section::with(|cs| {
+            let mut st = BLE_STATE.borrow(cs).borrow_mut();
+            match st.as_mut().and_then(|s| s.find_connection(conn_handle)) {
+                Some(c) if c.allows(service) => {
+                    c.service = service;
+                    true
+                }
+                _ => false,
+            }
+        })
     }
 
     pub unsafe extern "C" fn on_sync() {
@@ -1031,6 +1252,23 @@ mod nimble_glue {
         });
     }
 
+    /// Keys set aside while a device that says it is already paired pairs
+    /// again: (connection, identity mark, ours, theirs). Host task only.
+    static mut OLD_KEYS: Option<(u16, u8, ble_store_value_sec, ble_store_value_sec)> = None;
+
+    unsafe fn restore_old_keys(conn_handle: u16) {
+        let old = &mut *core::ptr::addr_of_mut!(OLD_KEYS);
+        if old.as_ref().is_some_and(|o| o.0 == conn_handle) {
+            if let Some((_, m, ours, theirs)) = old.take() {
+                if m == mark() {
+                    let _ = ble_store_write_our_sec(&ours);
+                    let _ = ble_store_write_peer_sec(&theirs);
+                    ::log::info!("[BLE] pairing failed: the old one stays");
+                }
+            }
+        }
+    }
+
     pub unsafe extern "C" fn gap_event_callback(
         event: *mut ble_gap_event,
         _arg: *mut core::ffi::c_void,
@@ -1060,6 +1298,7 @@ mod nimble_glue {
                         state.remove_connection(conn_handle);
                     }
                 });
+                restore_old_keys(conn_handle);
                 push_event(BleEvent::Disconnected { conn_handle, reason: disconnect.reason });
                 ::log::info!("[BLE] Disconnected (handle {}, reason {})", conn_handle, disconnect.reason);
             }
@@ -1086,6 +1325,7 @@ mod nimble_glue {
                 let from_radio = mesh_from_radio_handle();
                 let from_num = mesh_from_num_handle();
                 let mut service = ServiceType::Unknown;
+                let mut allowed = false;
                 critical_section::with(|cs| {
                     if let Some(state) = BLE_STATE.borrow(cs).borrow_mut().as_mut() {
                         if let Some(conn) = state.find_connection(conn_handle) {
@@ -1102,13 +1342,15 @@ mod nimble_glue {
                                 conn.service = ServiceType::Meshtastic;
                                 service = ServiceType::Meshtastic;
                             }
+                            allowed = conn.allows(conn.service);
                             if notify_on {
                                 conn.state = ConnectionState::Subscribed;
                             }
                         }
                     }
                 });
-                if service != ServiceType::Unknown {
+                // Events of strangers would push an app's data out of the queue.
+                if service != ServiceType::Unknown && allowed {
                     ::log::info!(
                         "[BLE] {:?} {} (handle {})",
                         service,
@@ -1124,22 +1366,39 @@ mod nimble_glue {
             }
             BLE_GAP_EVENT_ENC_CHANGE => {
                 let enc = event.__bindgen_anon_1.enc_change;
-                let encrypted = enc.status == 0;
+                let mut desc: ble_gap_conn_desc = core::mem::zeroed();
+                // Encryption alone is not enough: without the PIN anyone
+                // could have asked for it.
+                let encrypted = enc.status == 0
+                    && ble_gap_conn_find(enc.conn_handle, &mut desc) == 0
+                    && desc.sec_state.encrypted() != 0
+                    && desc.sec_state.authenticated() != 0
+                    && desc.sec_state.key_size() == 16;
+                let mut by_pin = false;
                 critical_section::with(|cs| {
                     if let Some(state) = BLE_STATE.borrow(cs).borrow_mut().as_mut() {
                         if let Some(conn) = state.find_connection(enc.conn_handle) {
-                            conn.encrypted = encrypted;
+                            conn.trusted = encrypted;
+                            by_pin = conn.pin_shown;
+                            conn.pin_shown = false;
                             if encrypted {
                                 conn.state = ConnectionState::Encrypted;
                             }
                         }
                     }
                 });
+                // The next pairing gets a fresh PIN, above all after a wrong
+                // one: every failed try gives away a little of it.
+                PAIRING_PIN.store(0, Ordering::SeqCst);
                 if encrypted {
-                    // The next pairing gets a fresh PIN.
-                    PAIRING_PIN.store(0, Ordering::SeqCst);
+                    OLD_KEYS = None;
+                    if by_pin {
+                        PIN_TRIES.store(0, Ordering::SeqCst);
+                    }
+                } else {
+                    restore_old_keys(enc.conn_handle);
                 }
-                ::log::info!("[BLE] link encryption {} (handle {})", if encrypted { "on" } else { "failed" }, enc.conn_handle);
+                ::log::info!("[BLE] link encryption {} (handle {})", if encrypted { "on, PIN verified" } else { "refused" }, enc.conn_handle);
                 push_event(BleEvent::EncryptionChanged { conn_handle: enc.conn_handle, encrypted });
             }
             BLE_GAP_EVENT_PASSKEY_ACTION => {
@@ -1147,28 +1406,63 @@ mod nimble_glue {
                 let mut io: ble_sm_io = core::mem::zeroed();
                 io.action = pk.params.action;
                 if pk.params.action as u32 == BLE_SM_IOACT_DISP {
+                    if PIN_TRIES.load(Ordering::SeqCst) >= MAX_PIN_TRIES {
+                        // Unanswered, this pairing times out.
+                        ::log::warn!("[BLE] too many failed pairings: choose Pair Bluetooth on the board");
+                        return 0;
+                    }
                     let mut pin = PAIRING_PIN.load(Ordering::SeqCst);
                     if pin == 0 {
-                        pin = 100_000 + esp_random() % 900_000;
-                        PAIRING_PIN.store(pin, Ordering::SeqCst);
+                        pin = choose_pin();
                     }
+                    // Used up, whatever becomes of this try.
+                    PAIRING_PIN.store(0, Ordering::SeqCst);
+                    PIN_TRIES.fetch_add(1, Ordering::SeqCst);
+                    critical_section::with(|cs| {
+                        if let Some(state) = BLE_STATE.borrow(cs).borrow_mut().as_mut() {
+                            if let Some(conn) = state.find_connection(pk.conn_handle) {
+                                conn.pin_shown = true;
+                                conn.since_ms = None;
+                            }
+                        }
+                    });
                     io.__bindgen_anon_1.passkey = pin;
                     let rc = ble_sm_inject_io(pk.conn_handle, &mut io);
-                    ::log::info!("[BLE] pairing PIN {:06} (rc {})", pin, rc);
+                    ::log::info!("[BLE] pairing PIN on the screen (rc {})", rc);
                     push_event(BleEvent::PasskeyDisplay { conn_handle: pk.conn_handle, pin });
                 } else if pk.params.action as u32 == BLE_SM_IOACT_NUMCMP {
-                    io.__bindgen_anon_1.numcmp_accept = 1;
+                    // Cannot happen with a display and no yes/no input; if
+                    // it does, nobody has compared the numbers.
+                    io.__bindgen_anon_1.numcmp_accept = 0;
                     let _ = ble_sm_inject_io(pk.conn_handle, &mut io);
-                    push_event(BleEvent::PasskeyDisplay { conn_handle: pk.conn_handle, pin: pk.params.numcmp });
                 }
             }
             BLE_GAP_EVENT_REPEAT_PAIRING => {
                 // The phone forgot us but we still hold its keys: drop the
                 // old bond and let it pair again.
                 let rp = event.__bindgen_anon_1.repeat_pairing;
+                if rp.new_authenticated() == 0 {
+                    // Someone using a paired phone's address without the PIN.
+                    return BLE_GAP_REPEAT_PAIRING_IGNORE as core::ffi::c_int;
+                }
                 let mut desc: ble_gap_conn_desc = core::mem::zeroed();
                 if ble_gap_conn_find(rp.conn_handle, &mut desc) == 0 {
-                    let _ = ble_store_util_delete_peer(&desc.peer_id_addr);
+                    // Anyone can claim a phone's address, so the old keys
+                    // come back unless the new pairing works.
+                    let old = &mut *core::ptr::addr_of_mut!(OLD_KEYS);
+                    if old.is_some() {
+                        return BLE_GAP_REPEAT_PAIRING_IGNORE as core::ffi::c_int;
+                    }
+                    let mut key: ble_store_key_sec = core::mem::zeroed();
+                    key.peer_addr = desc.peer_id_addr;
+                    let (mut ours, mut theirs): (ble_store_value_sec, ble_store_value_sec) = core::mem::zeroed();
+                    if ble_store_read_our_sec(&key, &mut ours) == 0 && ble_store_read_peer_sec(&key, &mut theirs) == 0 {
+                        *old = Some((rp.conn_handle, mark(), ours, theirs));
+                    }
+                    THIS_IDENTITY_ONLY.store(true, Ordering::SeqCst);
+                    let _ = ble_store_delete_our_sec(&key);
+                    let _ = ble_store_delete_peer_sec(&key);
+                    THIS_IDENTITY_ONLY.store(false, Ordering::SeqCst);
                 }
                 return BLE_GAP_REPEAT_PAIRING_RETRY as core::ffi::c_int;
             }
@@ -1185,14 +1479,10 @@ mod nimble_glue {
     ) -> core::ffi::c_int {
         let ctxt = &*ctxt;
         if ctxt.op as u32 == BLE_GATT_ACCESS_OP_WRITE_CHR {
+            if !admit(conn_handle, ServiceType::Nus) {
+                return REFUSED;
+            }
             let data = mbuf_to_vec(ctxt.om);
-            critical_section::with(|cs| {
-                if let Some(state) = BLE_STATE.borrow(cs).borrow_mut().as_mut() {
-                    if let Some(conn) = state.find_connection(conn_handle) {
-                        conn.service = ServiceType::Nus;
-                    }
-                }
-            });
             push_event(BleEvent::DataReceived {
                 conn_handle,
                 service: ServiceType::Nus,
@@ -1210,14 +1500,10 @@ mod nimble_glue {
     ) -> core::ffi::c_int {
         let ctxt = &*ctxt;
         if ctxt.op as u32 == BLE_GATT_ACCESS_OP_WRITE_CHR {
+            if !admit(conn_handle, ServiceType::Meshtastic) {
+                return REFUSED;
+            }
             let data = mbuf_to_vec(ctxt.om);
-            critical_section::with(|cs| {
-                if let Some(state) = BLE_STATE.borrow(cs).borrow_mut().as_mut() {
-                    if let Some(conn) = state.find_connection(conn_handle) {
-                        conn.service = ServiceType::Meshtastic;
-                    }
-                }
-            });
             push_event(BleEvent::DataReceived {
                 conn_handle,
                 service: ServiceType::Meshtastic,
@@ -1228,13 +1514,16 @@ mod nimble_glue {
     }
 
     unsafe extern "C" fn mesh_from_radio_cb(
-        _conn_handle: u16,
+        conn_handle: u16,
         _attr_handle: u16,
         ctxt: *mut ble_gatt_access_ctxt,
         _arg: *mut core::ffi::c_void,
     ) -> core::ffi::c_int {
         let ctxt = &*ctxt;
         if ctxt.op as u32 == BLE_GATT_ACCESS_OP_READ_CHR {
+            if !admit(conn_handle, ServiceType::Meshtastic) {
+                return REFUSED;
+            }
             let data = critical_section::with(|cs| {
                 BLE_STATE
                     .borrow(cs)
@@ -1254,13 +1543,16 @@ mod nimble_glue {
     }
 
     unsafe extern "C" fn mesh_from_num_cb(
-        _conn_handle: u16,
+        conn_handle: u16,
         _attr_handle: u16,
         ctxt: *mut ble_gatt_access_ctxt,
         _arg: *mut core::ffi::c_void,
     ) -> core::ffi::c_int {
         let ctxt = &*ctxt;
         if ctxt.op as u32 == BLE_GATT_ACCESS_OP_READ_CHR {
+            if !admit(conn_handle, ServiceType::Meshtastic) {
+                return REFUSED;
+            }
             let zero: [u8; 4] = [0; 4];
             let _ = os_mbuf_append(ctxt.om, zero.as_ptr() as *const core::ffi::c_void, 4);
         }

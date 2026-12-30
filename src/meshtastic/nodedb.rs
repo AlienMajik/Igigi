@@ -107,7 +107,7 @@ impl NodeDb {
 
     /// Find or create the entry for `num`, evicting the least valuable
     /// entry when full (nameless before named, stalest first, never a
-    /// favourite).
+    /// favourite, an ignored or a verified node).
     pub fn entry(&mut self, num: u32) -> &mut Node {
         if let Some(i) = self.nodes.iter().position(|n| n.num == num) {
             return &mut self.nodes[i];
@@ -121,7 +121,7 @@ impl NodeDb {
                 .nodes
                 .iter()
                 .enumerate()
-                .filter(|(_, n)| !n.favorite)
+                .filter(|(_, n)| !n.favorite && !n.ignored && !n.verified)
                 .min_by_key(|(_, n)| (n.has_user(), n.seq))
                 .map(|(i, _)| i)
                 .unwrap_or(0);
@@ -174,6 +174,21 @@ impl NodeDb {
             self.dirty = true;
             self.dirty_new = true;
         }
+    }
+
+    /// A node telling us about itself over the air, where anyone can use
+    /// its number. Once its key is known, only a record with the same key
+    /// is believed (as stock does); otherwise a stranger could put their
+    /// own key in its place and read the messages meant for it. Removing
+    /// the node in the app makes room for a new key.
+    pub fn learn_user(&mut self, num: u32, user: &[u8]) -> bool {
+        if let Some(known) = self.get(num).and_then(|n| n.public_key()) {
+            if pb::find_bytes(user, 8) != Some(&known[..]) {
+                return false;
+            }
+        }
+        self.set_user(num, user);
+        true
     }
 
     pub fn set_position(&mut self, num: u32, position: &[u8]) {

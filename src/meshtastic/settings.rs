@@ -261,7 +261,7 @@ fn typed_fields(section: usize) -> &'static [u32] {
         1 => &[1, 6, 7],
         2 => &[1, 3, 13],
         6 => &[1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 14, 106],
-        7 => &[1, 2],
+        7 => &[1],
         // The private key is written to the board, never read back.
         8 => &[1, 2],
         _ => &[],
@@ -386,6 +386,18 @@ impl Settings {
     }
 
     // ---- stored sections ----
+
+    /// (PIN or 0 for random, no PIN needed) from the Bluetooth section.
+    pub fn bluetooth_pin(&self) -> (u32, bool) {
+        match self.cfg(7, 2) {
+            2 => (0, true),
+            1 => {
+                let pin = self.cfg(7, 3);
+                (if (100_000..=999_999).contains(&pin) { pin } else { 0 }, false)
+            }
+            _ => (0, false),
+        }
+    }
 
     pub fn cfg(&self, section: usize, field: u32) -> u32 {
         pb::find_num(&self.config[section], field).unwrap_or(0) as u32
@@ -656,7 +668,7 @@ impl Settings {
                 }
             }
             7 => {
-                b.varint(1, 1).varint(2, 2); // enabled, NO_PIN
+                b.varint(1, 1); // always on; mode and PIN as stored
             }
             8 => {
                 if let Some(k) = public_key {
@@ -1185,6 +1197,23 @@ mod tests {
         b.boolean(4, true);
         set(&mut s, 8, &b);
         assert!(!s.is_managed());
+    }
+
+    #[test]
+    fn bluetooth_asks_for_a_pin_unless_told_not_to() {
+        let mut s = Settings::default();
+        assert_eq!(s.bluetooth_pin(), (0, false));
+        for (mode, pin, want) in [
+            (0, 0, (0, false)),
+            (1, 482_913, (482_913, false)),
+            (1, 12, (0, false)),
+            (2, 0, (0, true)),
+        ] {
+            let mut b = W::new();
+            b.boolean(1, true).varint_nz(2, mode).varint_nz(3, pin);
+            set(&mut s, 7, &b);
+            assert_eq!(s.bluetooth_pin(), want);
+        }
     }
 
     #[test]

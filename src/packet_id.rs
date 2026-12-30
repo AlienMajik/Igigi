@@ -17,9 +17,6 @@ const MAX_SEQUENCE: u32 = 0xFFFF_FFFE;
 const WAKE_SEQUENCE_SKIP: u32 = 256;
 
 
-const RNG_DATA_REG: u32 = 0x6003_5110;
-
-
 struct PacketIdState {
 
     session_id: u32,
@@ -98,23 +95,6 @@ fn rtc_write(slot: u32, value: u32) {
 fn hw_rng_u32() -> u32 {
 
     crate::rng::random_u32()
-}
-
-
-#[inline]
-#[allow(dead_code)]
-fn hw_rng_raw() -> u32 {
-    unsafe {
-        let rng_reg = RNG_DATA_REG as *const u32;
-
-        let r1 = core::ptr::read_volatile(rng_reg);
-
-        for _ in 0..10 {
-            core::hint::spin_loop();
-        }
-        let r2 = core::ptr::read_volatile(rng_reg);
-        r1 ^ r2.rotate_left(13)
-    }
 }
 
 

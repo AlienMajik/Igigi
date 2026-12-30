@@ -1,34 +1,37 @@
-Meshtastic 2.8 settings and modules, and fixes for messages that were not sent. Update recommended.
+**Security update. Please install it.** A single radio packet could restart a board in Meshtastic mode, anyone in Bluetooth range could use a board, and random numbers were not random.
 
 **Only for the Heltec WiFi LoRa 32 V4.** Attach the antenna first. New boards start on US frequencies.
 
 | File | Use it for | Address |
 |---|---|---|
-| `igigi-v1.7.0-heltec-v4-update.bin` | a board already running Igigi (keeps settings) | `0x10000` |
-| `igigi-v1.7.0-heltec-v4-install.bin` | first install (erases settings) | `0x0` |
+| `igigi-v1.7.1-heltec-v4-update.bin` | a board already running Igigi (keeps settings) | `0x10000` |
+| `igigi-v1.7.1-heltec-v4-install.bin` | first install (erases settings) | `0x0` |
 
 Update:
 
 ```bash
-esptool --chip esp32s3 --port PORT write-flash 0x10000 igigi-v1.7.0-heltec-v4-update.bin
+esptool --chip esp32s3 --port PORT write-flash 0x10000 igigi-v1.7.1-heltec-v4-update.bin
 ```
 
 Then press RST. For a first install, browser instructions and troubleshooting see the [README](https://github.com/AlienMajik/Igigi#install).
 
+**After updating:** connect from the Meshtastic or MeshCore app and type the six-digit PIN the board shows. Once per phone. If no PIN is asked, forget the board in the phone's Bluetooth settings first. Reticulum pairings stay.
+
 **Fixed**
-- Meshtastic: direct messages could vanish when the app attached the recipient's public key
-- Meshtastic: with transmit switched off, messages failed without a reason. The screen and the app now say so
-- Meshtastic: a direct message whose acknowledgement got lost was not acknowledged again
-- Meshtastic: the clock could jump 49.7 days ahead
-- MeshCore: the first message after a route changed failed. The board now sends it again to everyone in range if the route gives no answer
+- Anyone in Bluetooth range could connect in Meshtastic and MeshCore mode, read messages, send as you and change settings. A PIN is now required
+- The random number generator returned repeating values. The first messages after a restart could be ignored by neighbours as duplicates, and encryption on Meshtastic channels was weaker than it should be. Your private keys were made with a different, correct generator and do not need replacing
+- A crafted packet could restart the board, in Meshtastic mode with any settings
+- Someone could pass off their encryption key as that of a node you know and read direct messages meant for it
+- MeshCore: strangers could fill the memory or push out your contacts. A full contact list now stays as it is unless you turn on overwriting in the app
+- A hung board did not restart by itself
+- Pairing another phone could silently remove an older pairing. The board now remembers six
 
 **New**
-- Meshtastic settings and modules up to 2.8.4: store & forward, range test, neighbour info, status message, MQTT through the phone, remote administration, router roles, detection sensor, external notification, remote hardware, traffic management, EU_866 and EU_N_868. The [README](https://github.com/AlienMajik/Igigi#meshtastic-features) lists what is included and what is not
-- *Quick message* in the PRG menu sends a canned message
-- Up to 350 MeshCore contacts and 250 Meshtastic nodes
+- The Bluetooth PIN settings of the Meshtastic app (random, fixed, none) and the device PIN of the MeshCore app work. Random is safest
+- *Pair Bluetooth* in the menu shows a PIN in every mode
 
-**Changed:** your position is only sent on channels that have a position precision set, as in current Meshtastic. If yours stops appearing, set it in the channel's settings.
+**Changed:** a Meshtastic node that was reinstalled has a new key; remove it in the app so that the board accepts it. Phones and computers need Bluetooth 4.2 security.
 
-**Checked only by automated tests, not on the air:** store & forward, neighbour info, MQTT, the pin modules, mesh beacon, router roles, the new European regions.
+The full list of the security review is in [STATUS.md](https://github.com/AlienMajik/Igigi/blob/main/STATUS.md).
 
-**Not tested yet:** battery life, measured range, V4.3 boards on the air, and regions other than the US.
+**Not tested yet:** the phone apps with PIN pairing, battery life, measured range, V4.3 boards on the air, and regions other than the US.

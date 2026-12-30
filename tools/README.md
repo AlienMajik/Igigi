@@ -97,5 +97,10 @@ bytes), run `probe.py` after RNS exits and read the `TX:` counter from `AT+STATU
     vanished with the radio on.
   - `rnode_rawpair.py <port-a> <port-b> <txpower> <sizes>` — raw KISS frames each way,
     e.g. `2 100,254,255,400,508` (255 and up exercise split packets).
+  - `ble_pairing.py <igigi-port> <probe-port> <mode> [test]` — tries to get in over Bluetooth
+    without the PIN. The second board runs `examples/ble_probe.rs`. Save both boards' settings
+    first (`espflash read-flash 0x9000 0x6000`) and write them back afterwards.
+  - `ble_pc.py pair|reconnect|forget <igigi-port> <mode>` — this computer's adapter as the phone.
+    Then `rns_pair.sh "ble://RNode XXXX" <port>` runs Reticulum over Bluetooth.
   Make sure no earlier test process still holds either port (`pgrep -af rns_`): two
   readers on one port look exactly like radio failures.
