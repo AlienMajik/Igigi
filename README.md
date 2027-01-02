@@ -323,8 +323,8 @@ Tested on real V4.2 boards:
 - Over the air against stock Meshtastic 2.7.26, MeshCore companion 1.19.0 and RNode 1.86.
 - Between two Igigi boards: encrypted Meshtastic direct messages, remote administration,
   range test and telemetry; MeshCore messages over a route that no longer exists.
-- Columba on an Android tablet and an iPhone over Bluetooth: pairing with a PIN, reconnecting after a restart,
-  messages both ways, and switching over from the other apps.
+- Columba on an Android tablet and ReticaMsgr on an iPhone, over Bluetooth: pairing with a PIN,
+  reconnecting after a restart, messages both ways, and switching over from the other apps.
 - Bluetooth access, with a second board playing the intruder: without the PIN, with a wrong one,
   or pairing in a way that skips it, nothing can be read, written or received, in all three modes.
 - From a Linux computer over Bluetooth: Reticulum (link, packets and a transfer over the air), the

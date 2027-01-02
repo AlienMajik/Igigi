@@ -23,7 +23,7 @@ reconnect until the board is forgotten and paired again; it receives but does no
   dropped); NUS writes are always answered and, like notifications, need the paired link, as in RNode
   firmware.
 
-Confirmed on the user's Android tablet and iPhone (2027-01-02): both came back by themselves after each
+Confirmed with Columba on the user's Android tablet and ReticaMsgr on an iPhone (2027-01-02): both came back by themselves after each
 restart, without a PIN, within about 1.5 minutes. Messages were confirmed by the receiver both ways,
 a transfer of several KB one way.
 
