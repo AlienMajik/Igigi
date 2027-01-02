@@ -39,4 +39,4 @@ Then press RST. For a first install, browser instructions and troubleshooting se
 
 Details are in [STATUS.md](https://github.com/AlienMajik/Igigi/blob/main/STATUS.md).
 
-**Not tested yet:** the phone apps with PIN pairing. Please report what you see.
+**Tested with Columba on two Android devices:** pairing with a PIN, reconnecting after a restart, messages both ways, and switching over from the other apps. **Not tested yet:** iPhone apps. Please report what you see.

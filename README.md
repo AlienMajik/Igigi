@@ -323,7 +323,8 @@ Tested on real V4.2 boards:
 - Over the air against stock Meshtastic 2.7.26, MeshCore companion 1.19.0 and RNode 1.86.
 - Between two Igigi boards: encrypted Meshtastic direct messages, remote administration,
   range test and telemetry; MeshCore messages over a route that no longer exists.
-- Pairing and connecting Columba over Bluetooth (with v1.5.1).
+- Columba on two Android devices over Bluetooth: pairing with a PIN, reconnecting after a restart,
+  messages both ways, and switching over from the other apps.
 - Bluetooth access, with a second board playing the intruder: without the PIN, with a wrong one,
   or pairing in a way that skips it, nothing can be read, written or received, in all three modes.
 - From a Linux computer over Bluetooth: Reticulum (link, packets and a transfer over the air), the
@@ -332,8 +333,8 @@ Tested on real V4.2 boards:
 Checked only by automated tests, not on the air: store & forward, neighbour info, MQTT,
 the pin modules, mesh beacon, the router roles and the European Lite and Narrow regions.
 
-Not tested yet: battery life, measured range, long-term stability, the phone apps with this
-version, a V4.3 board on the air, and regions other than the US.
+Not tested yet: battery life, measured range, long-term stability, iPhone apps,
+a V4.3 board on the air, and regions other than the US.
 
 Not included: WiFi, GPS, updates over the air, and running two networks at once.
 This is young software; do not rely on it for emergencies.
