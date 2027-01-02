@@ -4,18 +4,25 @@
 
 # Igigi
 
-One firmware, three mesh networks: **Meshtastic**, **MeshCore** and
-**Reticulum (RNode)** on the Heltec WiFi LoRa 32 **V4**. Open an app and connect;
-the board notices which one it is and switches to that network by itself.
+**One Heltec V4. Three mesh networks. No reflashing.**
 
-- Works with the normal Meshtastic, MeshCore and Reticulum apps, over USB or Bluetooth
-- Remembers the last network and keeps running it with no app attached
-- Meshtastic 2.8 settings and modules: store & forward, range test, neighbour info,
-  remote administration, MQTT through the phone and [more](#meshtastic-features)
-- Battery percentage on every page, power off from the menu, LED dark when idle
+Igigi runs **Meshtastic**, **MeshCore** and **Reticulum (RNode)** on the Heltec WiFi LoRa 32 **V4**.
+Open the app you want and connect: the board notices which one it is and switches to that network
+by itself.
+
+- **Your usual apps:** Meshtastic, MeshCore, and Reticulum apps such as Columba, over USB or Bluetooth
+- **No phone needed afterwards:** it remembers the last network and keeps running it
+- **PIN pairing:** nobody gets in over Bluetooth without the PIN on the screen, unless you turn it off
+- **Meshtastic 2.8 settings and modules:** store & forward, range test, neighbour info, remote
+  administration, MQTT through the phone and [more](#meshtastic-features)
+- **Free and open source**
+
+**[Install it from your browser](#install)** (Chrome or Edge on a computer). This erases what is on the
+board, so read [Before you start](#before-you-start) first.
 
 **It runs one network at a time.** It does not bridge them, and while it is on
-one network it does not hear the other two.
+one network it does not hear the other two. Igigi is young, independent software, not made or
+endorsed by the Meshtastic, MeshCore or Reticulum projects. See [what is tested](#what-is-tested-and-what-is-not).
 
 [Build the same board](#build-the-same-board) · [Install](#install) · [First start](#first-start) · [Connect an app](#connect-an-app) ·
 [Screen and button](#screen-and-button) · [Updating](#updating) ·
