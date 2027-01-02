@@ -67,7 +67,7 @@ pub enum DecryptResult {
     },
 }
 
-const FIRMWARE_VERSION: &str = "Igigi v1.7.3";
+const FIRMWARE_VERSION: &str = "Igigi v1.7.4";
 const BAUD_RATE: u32 = 115200;
 const RX_BUFFER_SIZE: usize = 512;
 const DEFAULT_FREQUENCY: u32 = 915_000_000;
@@ -615,6 +615,8 @@ const NVS_KEY_MC_ADVERTS: &str = "mc_adverts";
 const MC_ADVERTS_SAVE_MS: u32 = 30 * 60 * 1000;
 /// Frames a Reticulum host may have waiting for a clear channel.
 const RN_TXQ_MAX: usize = 16;
+/// A mode is not taken over by a Reticulum packet this long after use.
+const MODE_HOLD_MS: u32 = 2 * 60 * 1000;
 /// Our device metrics go to the mesh hourly and to an attached app each minute.
 const MT_APP_TELEMETRY_INTERVAL_MS: u32 = 60 * 1000;
 /// Node list flash writes: soon after something new, rarely otherwise.
@@ -688,6 +690,16 @@ struct Igigi<SPI, NSS, RESET, BUSY, DIO1, CTX = sx1262::NoFemCtx> {
     sniffer: HelloSniffer,
     /// Byte stream the current serial session lives on.
     serial_source: SerialSource,
+    /// Bluetooth connection the bytes now being handled came from, and the
+    /// one the session belongs to (when `serial_source` is Bluetooth).
+    nus_conn: u16,
+    nus_session: u16,
+    /// Listens to the ports that do not have the session.
+    side_sniffer: HelloSniffer,
+    side_line: Vec<u8, 128>,
+    side_from: (SerialSource, u16),
+    /// Last time the app of the current mode was clearly in use.
+    mode_used_at: u32,
     /// A LoRa frame is (probably) on the air until this time; hold our TX.
     air_busy_until: u32,
     mt_seen: MtSeen,
@@ -867,6 +879,12 @@ where
             mc_last_rtc_save: 0,
             sniffer: HelloSniffer::new(),
             serial_source: SerialSource::Uart,
+            nus_conn: 0xFFFF,
+            nus_session: 0xFFFF,
+            side_sniffer: HelloSniffer::new(),
+            side_line: Vec::new(),
+            side_from: (SerialSource::Uart, 0xFFFF),
+            mode_used_at: 0,
             air_busy_until: 0,
             mt_seen: MtSeen::new(),
             mt_out: heapless::Vec::new(),
@@ -990,6 +1008,7 @@ where
             self.mode = mode;
             self.stats.protocol_switches += 1;
             self.mode_changed = true;
+            self.mode_used_at = millis();
             nvs::set_u8(NVS_KEY_MODE, mode.to_u8());
             // Nothing queued for the old network may leak onto the new one.
             self.meshcore.clear_outbound();
@@ -1666,6 +1685,7 @@ where
         self.reset_protocol();
         self.serial_protocol = protocol;
         self.serial_source = uart.active();
+        self.nus_session = self.nus_conn;
         let framing = match protocol {
             Protocol::Meshtastic => Framing::Meshtastic,
             Protocol::RNode => Framing::Kiss,
@@ -1698,6 +1718,15 @@ where
     #[inline(never)]
     fn process_serial_byte(&mut self, byte: u8, uart: &SerialIo) {
         let now = millis();
+        let from = (uart.active(), if uart.active() == SerialSource::BleNus { self.nus_conn } else { 0xFFFF });
+        let owner = (
+            self.serial_source,
+            if self.serial_source == SerialSource::BleNus { self.nus_session } else { 0xFFFF },
+        );
+        if self.serial_protocol != Protocol::Unknown && from != owner {
+            self.process_side_byte(byte, from, uart);
+            return;
+        }
         // "AT" typed between an app's frames after a pause opens the
         // console; inside a frame, or mid-stream, it is just data.
         // The pause opens a short window in which the command may arrive.
@@ -1747,6 +1776,47 @@ where
             return;
         }
         self.dispatch_serial_byte(byte, uart);
+    }
+
+    /// A byte from a port other than the one the app session is on. Another
+    /// app saying hello there takes over; AT commands are answered on the
+    /// side; the rest (a modem probe, a leftover) must not reach the
+    /// session's parser.
+    #[inline(never)]
+    fn process_side_byte(&mut self, byte: u8, from: (SerialSource, u16), uart: &SerialIo) {
+        if self.side_from != from {
+            self.side_from = from;
+            self.side_line.clear();
+            self.side_sniffer.set_framing(Framing::None, &[]);
+        }
+        if let Some(hello) = self.side_sniffer.feed(byte, false) {
+            let target = match hello {
+                Hello::Meshtastic => Protocol::Meshtastic,
+                Hello::RNode => Protocol::RNode,
+                Hello::Companion => Protocol::Companion,
+                Hello::At => return,
+            };
+            let mut sig = [0u8; 4];
+            sig.copy_from_slice(self.side_sniffer.hello_bytes(hello));
+            self.side_line.clear();
+            self.side_sniffer.set_framing(Framing::None, &[]);
+            self.begin_serial_session(target, &sig, uart);
+            return;
+        }
+        match byte {
+            b'\r' | b'\n' => {
+                if self.side_line.starts_with(b"AT") {
+                    core::mem::swap(&mut self.at_buffer, &mut self.side_line);
+                    self.process_at_command(uart);
+                    core::mem::swap(&mut self.at_buffer, &mut self.side_line);
+                }
+                self.side_line.clear();
+            }
+            0x20..=0x7E => {
+                let _ = self.side_line.push(byte);
+            }
+            _ => self.side_line.clear(),
+        }
     }
 
     #[inline(never)]
@@ -1998,6 +2068,9 @@ where
         {
             self.set_mode(Mode::Meshtastic);
         }
+        if frame.payload.first() == Some(&0x0A) {
+            self.mode_used_at = millis();
+        }
         self.meshtastic.tick(millis());
         match self.meshtastic.process_toradio(frame) {
             Some(meshtastic::ToRadioResponse::Inject(raw)) => {
@@ -2103,6 +2176,9 @@ where
             && (meshcore::MeshCore::looks_like_app_hello(frame) || SENDS.contains(&code))
         {
             self.set_mode(Mode::MeshCore);
+        }
+        if SENDS.contains(&code) {
+            self.mode_used_at = now;
         }
         self.meshcore.stats.battery_mv = self.battery.voltage_mv as u16;
         self.meshcore.handle_cmd(frame, now);
@@ -2292,6 +2368,13 @@ where
         }
         if frame.command == KissCommand::DataFrame as u8 {
             if self.mode != Mode::Reticulum && self.rnode.is_online() {
+                // Reticulum also sends by itself, with its app in the
+                // background. That must not take the radio away from an app
+                // someone is using.
+                if millis().wrapping_sub(self.mode_used_at) < MODE_HOLD_MS {
+                    log::info!("[RNode] frame dropped: {} is in use", self.mode.title());
+                    return;
+                }
                 self.set_mode(Mode::Reticulum);
             }
             if self.rnode.get_tx_data(frame).is_some() {
@@ -2377,17 +2460,17 @@ where
     /// cable (it may pass it to the phone).
     fn bt_pair(&mut self) -> u32 {
         let pin = self.ble.begin_pairing();
-        self.show_pin(pin);
+        self.show_pin(pin, self.mode == Mode::Reticulum);
         if self.serial_protocol == Protocol::RNode && self.serial_source != SerialSource::BleNus {
             self.rnode.indicate_bt_pin(pin);
         }
         pin
     }
 
-    fn show_pin(&mut self, pin: u32) {
+    fn show_pin(&mut self, pin: u32, rnode: bool) {
         use core::fmt::Write;
         let mut title: heapless::String<21> = heapless::String::new();
-        let _ = write!(title, "Pair {}", self.current_ble_name());
+        let _ = write!(title, "Pair {}", self.ble_name(if rnode { "RNode" } else { "Igigi" }));
         let mut text: heapless::String<64> = heapless::String::new();
         let _ = write!(text, "PIN  {:03} {:03}     Enter it on the  phone or computer", pin / 1000, pin % 1000);
         self.bt_pin_shown = true;
@@ -3886,6 +3969,7 @@ fn run_lunarcore() -> ! {
     log::info!("[INIT] Igigi OK (repeater: {})", if lunarcore.repeater_enabled { "ON" } else { "OFF" });
 
     log::info!("[INIT] Starting BLE stack");
+    serialio::quiet_nimble();
     match lunarcore.ble.init("Igigi") {
         Ok(()) => {
             log::info!("[INIT] BLE OK (NUS + Meshtastic services)");
@@ -3996,7 +4080,8 @@ fn run_lunarcore() -> ! {
                 ServiceType::Nus => {
                     let this_link = McLink::Ble(packet.conn_handle);
                     let nus_stream_session = lunarcore.serial_protocol != Protocol::Unknown
-                        && lunarcore.serial_source == SerialSource::BleNus;
+                        && lunarcore.serial_source == SerialSource::BleNus
+                        && lunarcore.nus_session == packet.conn_handle;
                     let is_companion = lunarcore.mc_link == this_link
                         || (!nus_stream_session
                             && meshcore::MeshCore::looks_like_app_hello(&packet.data));
@@ -4013,6 +4098,7 @@ fn run_lunarcore() -> ! {
                         lunarcore.handle_companion_cmd(&packet.data);
                     } else {
                         serial.set_active(SerialSource::BleNus);
+                        lunarcore.nus_conn = packet.conn_handle;
                         for &b in packet.data.iter() {
                             lunarcore.process_serial_byte(b, &serial);
                         }
@@ -4028,26 +4114,22 @@ fn run_lunarcore() -> ! {
 
         // Flush responses generated for BLE NUS stream clients
         if let Some(ble_out) = serial.take_ble_tx() {
-            lunarcore.ble.nus_broadcast(&ble_out);
+            let _ = lunarcore.ble.nus_send_stream(lunarcore.nus_session, &ble_out);
         }
 
         // Bluetooth identity follows the mode: an RNode in Reticulum mode
         // (that is what Reticulum apps look for), Igigi otherwise.
         if lunarcore.ble_profile_stale && lunarcore.ble.is_synced() {
             lunarcore.ble_profile_stale = false;
-            if lunarcore.mode == Mode::Reticulum {
-                let name = lunarcore.rnode_ble_name();
-                lunarcore.ble.set_profile(&name, true);
-            } else {
-                let name = lunarcore.ble_name("Igigi");
-                lunarcore.ble.set_profile(&name, false);
-            }
+            lunarcore.ble.set_names(&lunarcore.ble_name("Igigi"), &lunarcore.ble_name("RNode"));
+            lunarcore.ble.set_profile(lunarcore.mode == Mode::Reticulum);
         }
+        lunarcore.ble.service_advertising(now);
         lunarcore.apply_pin_policy();
         lunarcore.ble.service_security(now);
         while let Some(ev) = lunarcore.ble.poll_control_event() {
-            if let ble::BleEvent::PasskeyDisplay { pin, .. } = ev {
-                lunarcore.show_pin(pin);
+            if let ble::BleEvent::PasskeyDisplay { pin, rnode, .. } = ev {
+                lunarcore.show_pin(pin, rnode);
                 if lunarcore.serial_protocol == Protocol::RNode
                     && lunarcore.serial_source != SerialSource::BleNus
                 {
@@ -4071,11 +4153,6 @@ fn run_lunarcore() -> ! {
         {
             if let Err(e) = lunarcore.ble.start_advertising() {
                 log::warn!("[BLE] Advertising start failed: {:?}", e);
-            } else {
-                log::info!(
-                    "[BLE] Advertising as '{}'",
-                    if lunarcore.ble.is_rnode_profile() { "RNode (Reticulum)" } else { "Igigi" }
-                );
             }
         }
 
@@ -4192,7 +4269,6 @@ fn run_lunarcore() -> ! {
         // different app says hello, not on a timer. Only the AT console
         // lapses, so logs come back after you stop typing.
         {
-            let ble_now = lunarcore.ble.client_count();
             if lunarcore.serial_protocol == Protocol::AtCommand
                 && (now.wrapping_sub(lunarcore.last_serial_rx) as i32) > 30_000
             {
@@ -4200,7 +4276,7 @@ fn run_lunarcore() -> ! {
             }
             if lunarcore.serial_protocol != Protocol::Unknown
                 && lunarcore.serial_source == SerialSource::BleNus
-                && ble_now == 0
+                && !lunarcore.ble.is_connected(lunarcore.nus_session)
             {
                 log::info!("BLE stream client gone");
                 lunarcore.reset_protocol();

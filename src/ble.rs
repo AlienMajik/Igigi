@@ -13,6 +13,7 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use critical_section::Mutex;
 use heapless::{Deque, Vec};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::phoneq::PhoneQueue;
@@ -99,10 +100,9 @@ pub enum BleEvent {
     MtuExchange { conn_handle: u16, mtu: u16 },
     Subscribed { conn_handle: u16, service: ServiceType },
     Unsubscribed { conn_handle: u16, service: ServiceType },
-    DataReceived { conn_handle: u16, service: ServiceType, data: Vec<u8, RX_BUFFER_SIZE> },
     EncryptionChanged { conn_handle: u16, encrypted: bool },
     /// A phone is pairing: show this six-digit PIN to the user.
-    PasskeyDisplay { conn_handle: u16, pin: u32 },
+    PasskeyDisplay { conn_handle: u16, pin: u32, rnode: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -176,12 +176,36 @@ const FULL_LIMIT_MS: u32 = 5_000;
 
 static BLE_STATE: Mutex<RefCell<Option<BleState>>> = Mutex::new(RefCell::new(None));
 static EVENT_QUEUE: Mutex<RefCell<Deque<BleEvent, 24>>> = Mutex::new(RefCell::new(Deque::new()));
+/// What apps wrote, until the main loop gets to it. Sending a LoRa packet can
+/// keep it away for seconds, and losing a piece breaks a whole frame.
+static RX_DATA: std::sync::Mutex<(VecDeque<(u16, ServiceType, std::vec::Vec<u8>)>, usize)> =
+    std::sync::Mutex::new((VecDeque::new(), 0));
+const RX_DATA_LIMIT: usize = 48 * 1024;
+
+/// False when there is no room: the app is told, instead of losing data.
+fn push_data(conn_handle: u16, service: ServiceType, data: &[u8]) -> bool {
+    let Ok(mut q) = RX_DATA.lock() else { return false };
+    if q.1 + data.len() > RX_DATA_LIMIT || q.0.len() >= 1024 {
+        return false;
+    }
+    q.1 += data.len();
+    q.0.push_back((conn_handle, service, data.to_vec()));
+    true
+}
+
 static ADVERTISING: AtomicBool = AtomicBool::new(false);
 static SYNCED: AtomicBool = AtomicBool::new(false);
 static CONNECTION_COUNT: AtomicU16 = AtomicU16::new(0);
-/// Advertising as an RNode (Reticulum mode): NUS in the advertisement,
-/// own static address, PIN pairing with bonding.
+/// The board runs in Reticulum mode.
 static RNODE_PROFILE: AtomicBool = AtomicBool::new(false);
+/// The identity being advertised right now. A phone looks for the address it
+/// paired with, so both take turns whatever the mode is: opening an app is
+/// then enough to switch the board over.
+static ADV_RNODE: AtomicBool = AtomicBool::new(false);
+static ADV_SINCE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+const ADV_TURN_MS: u32 = 1_500;
+/// Connection that is pairing with the PIN; 0xFFFF = none.
+static PAIRING_CONN: AtomicU16 = AtomicU16::new(0xFFFF);
 /// The owner allowed Meshtastic apps without a PIN.
 /// PINs shown since the last pairing that worked. Every wrong try tells the
 /// other side whether one more digit bit was right, so a PIN that stays the
@@ -226,8 +250,8 @@ fn mesh_from_num_handle() -> u16 {
 
 struct BleState {
     connections: [Option<BleConnection>; MAX_CONNECTIONS],
-    device_name: [u8; 32],
-    device_name_len: usize,
+    /// Names of the two identities: Igigi, RNode.
+    names: [heapless::String<32>; 2],
     /// FromRadio frames waiting for each connected app, same slots as
     /// `connections`. Every app gets its own copy of what it should see.
     phones: [PhoneQueue; MAX_CONNECTIONS],
@@ -235,14 +259,10 @@ struct BleState {
 
 impl BleState {
     fn new(name: &str) -> Self {
-        let mut device_name = [0u8; 32];
-        let name_bytes = name.as_bytes();
-        let len = core::cmp::min(name_bytes.len(), 31);
-        device_name[..len].copy_from_slice(&name_bytes[..len]);
+        let n: heapless::String<32> = name.try_into().unwrap_or_default();
         Self {
             connections: [None, None, None],
-            device_name,
-            device_name_len: len,
+            names: [n.clone(), n],
             phones: core::array::from_fn(|_| PhoneQueue::new()),
         }
     }
@@ -355,49 +375,37 @@ impl BleManager {
         SYNCED.load(Ordering::SeqCst)
     }
 
-    /// Switch the Bluetooth personality. In Reticulum mode the device must
-    /// look like an RNode to be found: name "RNode XXXX", the Nordic UART
-    /// service in the advertisement itself, and PIN pairing with bonding
-    /// (Reticulum and Columba only use bonded devices). It gets its own
-    /// address so a phone keeps "RNode XXXX" and "Igigi" apart.
-    /// Advertising restarts with the new identity from the main loop.
-    pub fn set_profile(&mut self, name: &str, rnode: bool) {
+    /// To Reticulum apps the board must look like an RNode: name "RNode XXXX",
+    /// the Nordic UART service in the advertisement itself, and PIN pairing
+    /// with bonding. That identity has its own address, so a phone keeps
+    /// "RNode XXXX" and "Igigi XXXX" apart.
+    pub fn set_names(&mut self, igigi: &str, rnode: &str) {
+        critical_section::with(|cs| {
+            if let Some(s) = BLE_STATE.borrow(cs).borrow_mut().as_mut() {
+                s.names = [igigi.try_into().unwrap_or_default(), rnode.try_into().unwrap_or_default()];
+            }
+        });
+    }
+
+    /// Follow the mode: its identity is advertised next.
+    pub fn set_profile(&mut self, rnode: bool) {
         if !self.initialized {
             return;
         }
-        let changed = critical_section::with(|cs| {
-            let mut st = BLE_STATE.borrow(cs).borrow_mut();
-            match st.as_mut() {
-                Some(s) => {
-                    let same = &s.device_name[..s.device_name_len] == name.as_bytes()
-                        && RNODE_PROFILE.load(Ordering::SeqCst) == rnode;
-                    if !same {
-                        let n = name.as_bytes().len().min(31);
-                        s.device_name = [0; 32];
-                        s.device_name[..n].copy_from_slice(&name.as_bytes()[..n]);
-                        s.device_name_len = n;
-                    }
-                    !same
-                }
-                None => false,
-            }
-        });
-        if !changed {
-            return;
-        }
         RNODE_PROFILE.store(rnode, Ordering::SeqCst);
-        #[cfg(target_arch = "xtensa")]
-        unsafe {
-            let mut buf = [0u8; 32];
-            let n = name.as_bytes().len().min(31);
-            buf[..n].copy_from_slice(&name.as_bytes()[..n]);
-            let _ = esp_idf_sys::ble_svc_gap_device_name_set(buf.as_ptr() as *const core::ffi::c_char);
-            if ADVERTISING.load(Ordering::SeqCst) {
-                let _ = esp_idf_sys::ble_gap_adv_stop();
-                ADVERTISING.store(false, Ordering::SeqCst);
-            }
+        if self.is_advertising() {
+            let _ = self.stop_advertising();
         }
-        ::log::info!("[BLE] identity '{}' ({})", name, if rnode { "RNode" } else { "standard" });
+        ADV_RNODE.store(rnode, Ordering::SeqCst);
+        ::log::info!("[BLE] identity of this mode: {}", if rnode { "RNode" } else { "Igigi" });
+    }
+
+    /// Let the two identities take turns. The main loop restarts advertising.
+    pub fn service_advertising(&mut self, now: u32) {
+        if self.is_advertising() && now.wrapping_sub(ADV_SINCE.load(Ordering::SeqCst)) >= ADV_TURN_MS {
+            let _ = self.stop_advertising();
+            ADV_RNODE.fetch_xor(true, Ordering::SeqCst);
+        }
     }
 
     pub fn is_rnode_profile(&self) -> bool {
@@ -515,31 +523,9 @@ impl BleManager {
         0
     }
 
-    /// Next connection/pairing event (everything except received data,
-    /// which read_with_service() hands out).
+    /// Next connection/pairing event.
     pub fn poll_control_event(&self) -> Option<BleEvent> {
-        if !self.initialized {
-            return None;
-        }
-        critical_section::with(|cs| {
-            let mut queue = EVENT_QUEUE.borrow(cs).borrow_mut();
-            if !queue.iter().any(|e| !matches!(e, BleEvent::DataReceived { .. })) {
-                return None;
-            }
-            let mut temp: Deque<BleEvent, 24> = Deque::new();
-            let mut result = None;
-            while let Some(event) = queue.pop_front() {
-                if result.is_none() && !matches!(event, BleEvent::DataReceived { .. }) {
-                    result = Some(event);
-                    continue;
-                }
-                let _ = temp.push_back(event);
-            }
-            while let Some(event) = temp.pop_front() {
-                let _ = queue.push_back(event);
-            }
-            result
-        })
+        critical_section::with(|cs| EVENT_QUEUE.borrow(cs).borrow_mut().pop_front())
     }
 
     /// Send a byte stream (Reticulum KISS) to one NUS client, waiting out
@@ -570,15 +556,9 @@ impl BleManager {
 
             let (adv_data, scan_rsp) = critical_section::with(|cs| {
                 let state = BLE_STATE.borrow(cs).borrow();
-                let name: heapless::String<32> = if let Some(s) = state.as_ref() {
-                    core::str::from_utf8(&s.device_name[..s.device_name_len])
-                        .unwrap_or("Igigi")
-                        .try_into()
-                        .unwrap_or_default()
-                } else {
-                    "Igigi".try_into().unwrap_or_default()
-                };
-                if RNODE_PROFILE.load(Ordering::SeqCst) {
+                let rnode = ADV_RNODE.load(Ordering::SeqCst);
+                let name = state.as_ref().map(|s| s.names[rnode as usize].clone()).unwrap_or_default();
+                if rnode {
                     (build_rnode_adv_data(), build_rnode_scan_rsp(&name))
                 } else {
                     (build_adv_data(&name), build_scan_rsp(&name))
@@ -601,7 +581,7 @@ impl BleManager {
             adv_params.itvl_max = 320; // 200ms
             adv_params.channel_map = 0x07;
 
-            let own_addr = if RNODE_PROFILE.load(Ordering::SeqCst) && RND_ADDR_OK.load(Ordering::SeqCst) {
+            let own_addr = if ADV_RNODE.load(Ordering::SeqCst) && RND_ADDR_OK.load(Ordering::SeqCst) {
                 BLE_OWN_ADDR_RANDOM as u8
             } else {
                 BLE_OWN_ADDR_PUBLIC as u8
@@ -619,6 +599,8 @@ impl BleManager {
                 return Err(BleError::StackError(rc));
             }
         }
+        #[cfg(target_arch = "xtensa")]
+        ADV_SINCE.store(unsafe { esp_idf_sys::xTaskGetTickCount() }, Ordering::SeqCst);
         ADVERTISING.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -865,44 +847,15 @@ impl BleManager {
         }
     }
 
-    pub fn poll_event(&self) -> Option<BleEvent> {
-        critical_section::with(|cs| EVENT_QUEUE.borrow(cs).borrow_mut().pop_front())
-    }
-
-    pub fn read(&self) -> Option<Vec<u8, RX_BUFFER_SIZE>> {
-        self.read_with_service().map(|packet| packet.data)
-    }
-
-    /// Pull the next received-data event out of the event queue, preserving the
-    /// relative order of the remaining events.
+    /// The next piece of data an app wrote.
     pub fn read_with_service(&self) -> Option<BleDataPacket> {
-        if !self.initialized {
-            return None;
-        }
-        critical_section::with(|cs| {
-            let mut queue = EVENT_QUEUE.borrow(cs).borrow_mut();
-            let has_data = queue
-                .iter()
-                .any(|e| matches!(e, BleEvent::DataReceived { .. }));
-            if !has_data {
-                return None;
-            }
-            let mut temp: Deque<BleEvent, 24> = Deque::new();
-            let mut result = None;
-            while let Some(event) = queue.pop_front() {
-                if result.is_none() {
-                    if let BleEvent::DataReceived { conn_handle, service, data } = event {
-                        result = Some(BleDataPacket { conn_handle, service, data });
-                        continue;
-                    }
-                }
-                let _ = temp.push_back(event);
-            }
-            while let Some(event) = temp.pop_front() {
-                let _ = queue.push_back(event);
-            }
-            result
-        })
+        let (conn_handle, service, data) = {
+            let mut q = RX_DATA.lock().ok()?;
+            let d = q.0.pop_front()?;
+            q.1 -= d.2.len();
+            d
+        };
+        Some(BleDataPacket { conn_handle, service, data: Vec::from_slice(&data).ok()? })
     }
 
     pub fn disconnect(&self, conn_handle: u16) -> Result<(), BleError> {
@@ -950,7 +903,7 @@ fn notify(conn_handle: u16, chr_val_handle: u16, data: &[u8]) -> Result<(), BleE
     Ok(())
 }
 
-/// Like `notify`, but a full transmit buffer is waited out (up to ~200 ms)
+/// Like `notify`, but a full transmit buffer is waited out (up to 400 ms)
 /// instead of dropping the chunk: a byte stream must arrive whole.
 fn notify_patient(conn_handle: u16, chr_val_handle: u16, data: &[u8]) -> Result<(), BleError> {
     let mut tries = 0;
@@ -961,12 +914,12 @@ fn notify_patient(conn_handle: u16, chr_val_handle: u16, data: &[u8]) -> Result<
             Err(BleError::StackError(7)) => return Err(BleError::NotConnected),
             Err(e) => {
                 tries += 1;
-                if tries > 20 {
+                if tries > 40 {
                     return Err(e);
                 }
                 #[cfg(target_arch = "xtensa")]
                 unsafe {
-                    esp_idf_sys::vTaskDelay(1);
+                    esp_idf_sys::vTaskDelay(10);
                 }
             }
         }
@@ -1013,7 +966,11 @@ mod nimble_glue {
                 access_cb: Some(nus_access_cb),
                 arg: core::ptr::null_mut(),
                 descriptors: core::ptr::null_mut(),
-                flags: (BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP) as ble_gatt_chr_flags,
+                // As RNode firmware has it: writes are answered, so an app
+                // notices a refused one, and nothing works before the link
+                // is encrypted -- an app must not think it is ready sooner.
+                flags: (BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC | BLE_GATT_CHR_F_WRITE_AUTHEN)
+                    as ble_gatt_chr_flags,
                 min_key_size: 0,
                 val_handle: core::ptr::addr_of_mut!(NUS_RX_VAL_HANDLE),
                 cpfd: core::ptr::null_mut(),
@@ -1023,7 +980,9 @@ mod nimble_glue {
                 access_cb: Some(nus_access_cb),
                 arg: core::ptr::null_mut(),
                 descriptors: core::ptr::null_mut(),
-                flags: BLE_GATT_CHR_F_NOTIFY as ble_gatt_chr_flags,
+                flags: (BLE_GATT_CHR_F_NOTIFY
+                    | BLE_GATT_CHR_F_NOTIFY_INDICATE_ENC
+                    | BLE_GATT_CHR_F_NOTIFY_INDICATE_AUTHEN) as ble_gatt_chr_flags,
                 min_key_size: 0,
                 val_handle: core::ptr::addr_of_mut!(NUS_TX_VAL_HANDLE),
                 cpfd: core::ptr::null_mut(),
@@ -1102,6 +1061,10 @@ mod nimble_glue {
 
     extern "C" {
         fn ble_store_config_init();
+        // In no public header.
+        fn ble_gap_preempt();
+        fn ble_gap_preempt_done();
+        fn ble_hs_pvcy_remove_entry(addr_type: u8, addr: *const u8) -> core::ffi::c_int;
     }
 
     // The conversion depends on this layout.
@@ -1141,6 +1104,14 @@ mod nimble_glue {
                 }
             }
         }
+        // See store_write: these are not kept any more.
+        for i in 1..=CONFIG_BT_NIMBLE_MAX_BONDS {
+            let mut key: heapless::String<16> = heapless::String::new();
+            let _ = core::fmt::write(&mut key, format_args!("rpa_rec_{}\0", i));
+            if nvs_erase_key(h, key.as_ptr().cast()) == ESP_OK {
+                let _ = nvs_commit(h);
+            }
+        }
         if done > 0 {
             let rc = nvs_commit(h);
             ::log::info!("[BLE] converted {} saved pairing keys (rc {})", done, rc);
@@ -1176,8 +1147,53 @@ mod nimble_glue {
         obj_type as u32 == BLE_STORE_OBJ_TYPE_OUR_SEC || obj_type as u32 == BLE_STORE_OBJ_TYPE_PEER_SEC
     }
 
-    fn mark() -> u8 {
-        if RNODE_PROFILE.load(Ordering::SeqCst) { 0 } else { IGIGI_KEYS }
+    /// Mark to use whatever the connections say; 0xFF = none.
+    static FORCED_MARK: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0xFF);
+
+    fn mark_of(rnode: bool) -> u8 {
+        if rnode { 0 } else { IGIGI_KEYS }
+    }
+
+    /// The identity a device connected to.
+    pub unsafe fn is_rnode(conn_handle: u16) -> bool {
+        let mut d: ble_gap_conn_desc = core::mem::zeroed();
+        if RND_ADDR_OK.load(Ordering::SeqCst) && ble_gap_conn_find(conn_handle, &mut d) == 0 {
+            return d.our_id_addr.type_ as u32 == BLE_ADDR_RANDOM;
+        }
+        RNODE_PROFILE.load(Ordering::SeqCst)
+    }
+
+    /// Whose keys NimBLE wants: it only names the device. One phone can be
+    /// connected to both identities, so take the connection that is pairing,
+    /// or else the newest one that is not encrypted yet.
+    unsafe fn mark_for(peer: &ble_addr_t) -> u8 {
+        let forced = FORCED_MARK.load(Ordering::SeqCst);
+        if forced != 0xFF {
+            return forced;
+        }
+        let mut d: ble_gap_conn_desc = core::mem::zeroed();
+        let mut handles: Vec<u16, { MAX_CONNECTIONS + 2 }> = Vec::new();
+        let _ = handles.push(PAIRING_CONN.load(Ordering::SeqCst));
+        // Finds the newest, also before its connect event.
+        if ble_gap_conn_find_by_addr(peer, &mut d) == 0 {
+            let _ = handles.push(d.conn_handle);
+        }
+        critical_section::with(|cs| {
+            if let Some(s) = BLE_STATE.borrow(cs).borrow().as_ref() {
+                handles.extend(s.connections.iter().flatten().map(|c| c.handle));
+            }
+        });
+        let mut other = None;
+        for (i, &h) in handles.iter().enumerate() {
+            if h == 0xFFFF || ble_gap_conn_find(h, &mut d) != 0 || d.peer_id_addr.val != peer.val {
+                continue;
+            }
+            if i == 0 || d.sec_state.encrypted() == 0 {
+                return mark_of(is_rnode(h));
+            }
+            other = other.or(Some(h));
+        }
+        mark_of(other.map_or(RNODE_PROFILE.load(Ordering::SeqCst), |h| is_rnode(h)))
     }
 
     unsafe extern "C" fn store_read(
@@ -1192,10 +1208,18 @@ mod nimble_glue {
         let mut k = *key;
         // An empty address means "any": counting and listing see all keys.
         let a = k.sec.peer_addr;
-        if a.type_ != 0 || a.val != [0; 6] {
-            k.sec.peer_addr.type_ |= mark();
+        let named = a.type_ != 0 || a.val != [0; 6];
+        if named {
+            k.sec.peer_addr.type_ |= mark_for(&a);
         }
         let rc = read(obj_type, &k, value);
+        if named && rc != 0 {
+            ::log::info!(
+                "[BLE] no {} key for {:02x}/..{:02x}{:02x} (rc {})",
+                if k.sec.peer_addr.type_ & IGIGI_KEYS != 0 { "Igigi" } else { "RNode" },
+                a.type_, a.val[1], a.val[0], rc
+            );
+        }
         if rc == 0 {
             (*value).sec.peer_addr.type_ &= !IGIGI_KEYS;
         }
@@ -1211,7 +1235,10 @@ mod nimble_glue {
             // Subscriptions and addresses are kept for paired devices only.
             let peer = match obj_type as u32 {
                 BLE_STORE_OBJ_TYPE_CCCD => (*value).cccd.peer_addr,
-                BLE_STORE_OBJ_TYPE_PEER_ADDR => (*value).rpa_rec.peer_addr,
+                // One per random address a phone ever paired with, and
+                // never removed. With the table full NimBLE throws out the
+                // oldest paired device -- often the one just paired.
+                BLE_STORE_OBJ_TYPE_PEER_ADDR => return 0,
                 BLE_STORE_OBJ_TYPE_CSFC => (*value).csfc.peer_addr,
                 _ => return write(obj_type, value),
             };
@@ -1229,8 +1256,42 @@ mod nimble_glue {
             return 0;
         }
         let mut v = *value;
-        v.sec.peer_addr.type_ |= mark();
+        v.sec.peer_addr.type_ |= mark_for(&v.sec.peer_addr);
+        // NimBLE writes to flash only when the number of keys changes. New
+        // keys in place of old ones would be gone after a restart.
+        if let Some(delete) = STORE_DELETE {
+            let mut k: ble_store_key = core::mem::zeroed();
+            k.sec.peer_addr = v.sec.peer_addr;
+            let _ = delete(obj_type, &k);
+            if obj_type as u32 == BLE_STORE_OBJ_TYPE_PEER_SEC && v.sec.irk_present() != 0 {
+                forget_old_irk(&v.sec, k, delete);
+            }
+        }
         write(obj_type, &v)
+    }
+
+    /// Android makes a new identity key (IRK) after forgetting its last
+    /// device. Only with the current one can the board tell which phone is
+    /// behind a changing address, and the controller keeps the first it got.
+    unsafe fn forget_old_irk(
+        new: &ble_store_value_sec,
+        mut k: ble_store_key,
+        delete: unsafe extern "C" fn(core::ffi::c_int, *const ble_store_key) -> core::ffi::c_int,
+    ) {
+        // The same phone paired with the other identity before that: the
+        // phone has forgotten it, and its old key would be loaded first
+        // after a restart.
+        k.sec.peer_addr.type_ ^= IGIGI_KEYS;
+        let mut other: ble_store_value = core::mem::zeroed();
+        let peer_sec = BLE_STORE_OBJ_TYPE_PEER_SEC as core::ffi::c_int;
+        if STORE_READ.is_some_and(|read| read(peer_sec, &k, &mut other) == 0) && other.sec.irk != new.irk {
+            let _ = delete(peer_sec, &k);
+            let _ = delete(BLE_STORE_OBJ_TYPE_OUR_SEC as core::ffi::c_int, &k);
+        }
+        // NimBLE adds the new key right after this.
+        ble_gap_preempt();
+        let _ = ble_hs_pvcy_remove_entry(new.peer_addr.type_ & !IGIGI_KEYS, new.peer_addr.val.as_ptr());
+        ble_gap_preempt_done();
     }
 
     unsafe extern "C" fn store_delete(
@@ -1242,7 +1303,7 @@ mod nimble_glue {
             return delete(obj_type, key);
         }
         let mut k = *key;
-        k.sec.peer_addr.type_ |= mark();
+        k.sec.peer_addr.type_ |= mark_for(&k.sec.peer_addr);
         let rc = delete(obj_type, &k);
         if rc != BLE_HS_ENOENT as core::ffi::c_int || THIS_IDENTITY_ONLY.load(Ordering::SeqCst) {
             return rc;
@@ -1340,11 +1401,11 @@ mod nimble_glue {
         let old = &mut *core::ptr::addr_of_mut!(OLD_KEYS);
         if old.as_ref().is_some_and(|o| o.0 == conn_handle) {
             if let Some((_, m, ours, theirs)) = old.take() {
-                if m == mark() {
-                    let _ = ble_store_write_our_sec(&ours);
-                    let _ = ble_store_write_peer_sec(&theirs);
-                    ::log::info!("[BLE] pairing failed: the old one stays");
-                }
+                FORCED_MARK.store(m, Ordering::SeqCst);
+                let _ = ble_store_write_our_sec(&ours);
+                let _ = ble_store_write_peer_sec(&theirs);
+                FORCED_MARK.store(0xFF, Ordering::SeqCst);
+                ::log::info!("[BLE] pairing failed: the old one stays");
             }
         }
     }
@@ -1368,8 +1429,25 @@ mod nimble_glue {
             new
         });
         if new {
+            let rnode = is_rnode(conn_handle);
+            // Phones read the name again once connected.
+            let name = critical_section::with(|cs| {
+                BLE_STATE.borrow(cs).borrow().as_ref().map(|s| s.names[rnode as usize].clone())
+            });
+            if let Some(n) = name {
+                let mut buf = [0u8; 33];
+                buf[..n.len()].copy_from_slice(n.as_bytes());
+                let _ = ble_svc_gap_device_name_set(buf.as_ptr().cast());
+            }
             push_event(BleEvent::Connected { conn_handle });
-            ::log::info!("[BLE] Connected (handle {})", conn_handle);
+            let mut d: ble_gap_conn_desc = core::mem::zeroed();
+            let _ = ble_gap_conn_find(conn_handle, &mut d);
+            let (i, o) = (d.peer_id_addr, d.peer_ota_addr);
+            ::log::info!(
+                "[BLE] Connected to {} (handle {}, device {:02x}/..{:02x}{:02x}, on air {:02x}/..{:02x}{:02x})",
+                if rnode { "RNode" } else { "Igigi" }, conn_handle,
+                i.type_, i.val[1], i.val[0], o.type_, o.val[1], o.val[0]
+            );
         }
     }
 
@@ -1398,6 +1476,7 @@ mod nimble_glue {
                         state.remove_connection(conn_handle);
                     }
                 });
+                let _ = PAIRING_CONN.compare_exchange(conn_handle, 0xFFFF, Ordering::SeqCst, Ordering::SeqCst);
                 restore_old_keys(conn_handle);
                 push_event(BleEvent::Disconnected { conn_handle, reason: disconnect.reason });
                 ::log::info!("[BLE] Disconnected (handle {}, reason {})", conn_handle, disconnect.reason);
@@ -1493,6 +1572,7 @@ mod nimble_glue {
                 // The next pairing gets a fresh PIN, above all after a wrong
                 // one: every failed try gives away a little of it.
                 PAIRING_PIN.store(0, Ordering::SeqCst);
+                let _ = PAIRING_CONN.compare_exchange(enc.conn_handle, 0xFFFF, Ordering::SeqCst, Ordering::SeqCst);
                 if encrypted {
                     OLD_KEYS = None;
                     if by_pin {
@@ -1501,7 +1581,10 @@ mod nimble_glue {
                 } else {
                     restore_old_keys(enc.conn_handle);
                 }
-                ::log::info!("[BLE] link encryption {} (handle {})", if encrypted { "on, PIN verified" } else { "refused" }, enc.conn_handle);
+                ::log::info!(
+                    "[BLE] link encryption {} (handle {}, status {})",
+                    if encrypted { "on, PIN verified" } else { "refused" }, enc.conn_handle, enc.status
+                );
                 push_event(BleEvent::EncryptionChanged { conn_handle: enc.conn_handle, encrypted });
             }
             BLE_GAP_EVENT_PASSKEY_ACTION => {
@@ -1522,6 +1605,7 @@ mod nimble_glue {
                     // Used up, whatever becomes of this try.
                     PAIRING_PIN.store(0, Ordering::SeqCst);
                     PIN_TRIES.fetch_add(1, Ordering::SeqCst);
+                    PAIRING_CONN.store(pk.conn_handle, Ordering::SeqCst);
                     critical_section::with(|cs| {
                         if let Some(state) = BLE_STATE.borrow(cs).borrow_mut().as_mut() {
                             if let Some(conn) = state.find_connection(pk.conn_handle) {
@@ -1533,7 +1617,7 @@ mod nimble_glue {
                     io.__bindgen_anon_1.passkey = pin;
                     let rc = ble_sm_inject_io(pk.conn_handle, &mut io);
                     ::log::info!("[BLE] pairing PIN on the screen (rc {})", rc);
-                    push_event(BleEvent::PasskeyDisplay { conn_handle: pk.conn_handle, pin });
+                    push_event(BleEvent::PasskeyDisplay { conn_handle: pk.conn_handle, pin, rnode: is_rnode(pk.conn_handle) });
                 } else if pk.params.action as u32 == BLE_SM_IOACT_NUMCMP {
                     // Cannot happen with a display and no yes/no input; if
                     // it does, nobody has compared the numbers.
@@ -1557,16 +1641,20 @@ mod nimble_glue {
                     if old.is_some() {
                         return BLE_GAP_REPEAT_PAIRING_IGNORE as core::ffi::c_int;
                     }
+                    let m = mark_of(is_rnode(rp.conn_handle));
+                    FORCED_MARK.store(m, Ordering::SeqCst);
                     let mut key: ble_store_key_sec = core::mem::zeroed();
                     key.peer_addr = desc.peer_id_addr;
                     let (mut ours, mut theirs): (ble_store_value_sec, ble_store_value_sec) = core::mem::zeroed();
                     if ble_store_read_our_sec(&key, &mut ours) == 0 && ble_store_read_peer_sec(&key, &mut theirs) == 0 {
-                        *old = Some((rp.conn_handle, mark(), ours, theirs));
+                        *old = Some((rp.conn_handle, m, ours, theirs));
                     }
                     THIS_IDENTITY_ONLY.store(true, Ordering::SeqCst);
                     let _ = ble_store_delete_our_sec(&key);
                     let _ = ble_store_delete_peer_sec(&key);
                     THIS_IDENTITY_ONLY.store(false, Ordering::SeqCst);
+                    FORCED_MARK.store(0xFF, Ordering::SeqCst);
+                    ::log::info!("[BLE] already paired, pairing again (handle {})", rp.conn_handle);
                 }
                 return BLE_GAP_REPEAT_PAIRING_RETRY as core::ffi::c_int;
             }
@@ -1586,12 +1674,10 @@ mod nimble_glue {
             if !admit(conn_handle, ServiceType::Nus) {
                 return REFUSED;
             }
-            let data = mbuf_to_vec(ctxt.om);
-            push_event(BleEvent::DataReceived {
-                conn_handle,
-                service: ServiceType::Nus,
-                data,
-            });
+            if !push_data(conn_handle, ServiceType::Nus, &mbuf_to_vec(ctxt.om)) {
+                ::log::warn!("[BLE] no room for data from an app");
+                return BLE_ATT_ERR_INSUFFICIENT_RES as core::ffi::c_int;
+            }
         }
         0
     }
@@ -1607,12 +1693,10 @@ mod nimble_glue {
             if !admit(conn_handle, ServiceType::Meshtastic) {
                 return REFUSED;
             }
-            let data = mbuf_to_vec(ctxt.om);
-            push_event(BleEvent::DataReceived {
-                conn_handle,
-                service: ServiceType::Meshtastic,
-                data,
-            });
+            if !push_data(conn_handle, ServiceType::Meshtastic, &mbuf_to_vec(ctxt.om)) {
+                ::log::warn!("[BLE] no room for data from an app");
+                return BLE_ATT_ERR_INSUFFICIENT_RES as core::ffi::c_int;
+            }
         }
         0
     }

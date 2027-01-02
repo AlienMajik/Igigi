@@ -207,17 +207,19 @@ channel statistics, airtime limits, CSMA and battery reports a real RNode sends.
 - **USB:** add an `RNodeInterface` with the board's serial port (in MeshChatX:
   Interfaces → RNode, pick the port). The board switches to Reticulum mode by
   itself when the app opens the port.
-- **Bluetooth:** put the board in Reticulum mode first (long press → Reticulum). It then
-  advertises as **`RNode XXXX`** and must be **paired** before an app will use
-  it — Reticulum and Columba only talk to bonded devices:
+- **Bluetooth:** in every mode the board can also be found as **`RNode XXXX`**. It must be
+  **paired** before an app will use it, because Reticulum and Columba only talk to bonded devices.
+  Opening the app then switches the board to Reticulum mode by itself:
   1. Phone or computer Bluetooth settings (or Columba's RNode wizard) → pair
      with `RNode XXXX`.
   2. Type the six-digit PIN the OLED shows.
   3. In the app choose the paired device (RNS config: `port = ble://RNode XXXX`).
 - `AT+BT` shows the Bluetooth name and paired count, `AT+BTPAIR` shows a PIN,
   `AT+BTUNPAIR` forgets all paired devices. `rnodeconf -p` also starts pairing.
-- In the other two modes the board advertises as `Igigi XXXX` on a
-  different Bluetooth address — so a phone keeps the two apart and pairs with each once.
+- The Meshtastic and MeshCore apps use `Igigi XXXX`, which has a different Bluetooth
+  address, so a phone keeps the two apart and pairs with each once.
+- There is one radio. Within two minutes of sending from a Meshtastic or MeshCore app, packets
+  that Reticulum sends by itself in the background do not take the radio away. Connecting does.
 
 A host can store radio settings on the board (`rnodeconf --tnc ...`); they are
 restored at boot. Igigi's identity and firmware cannot be rewritten by
@@ -269,6 +271,7 @@ a full erase.
 | Computer does not see the board | Another cable (many only charge); hold PRG, tap RST, release PRG |
 | Blank screen after flashing | Press RST. If still blank, erase and install again |
 | Blank screen in use | It sleeps after 5 minutes: press PRG. If it was powered off: press RST |
+| Columba receives but does not send | In Columba: Settings → Message Delivery & Retrieval → Default Delivery Method → **Direct (Link-based)**. *Propagated* needs a relay you can reach. Also check that the contact has the address the other phone announces now; it changes with a new identity |
 | App cannot find it over Bluetooth | Close other apps that may hold the connection; look for the name in the table above; forget the old entry on the phone |
 | Reticulum app does not list it | Switch the board to Reticulum mode and pair first |
 | A device paired before v1.7.1 no longer gets in, or keeps dropping | That pairing had no PIN. Forget the board (`RNode XXXX` too) in the device's Bluetooth settings and pair again |
@@ -386,7 +389,7 @@ Use `--after watchdog-reset`: a plain reset over native USB tends to land back i
 - `STATUS.md` holds the engineering notes; `tools/README.md` describes the scripts
 
 **Releasing:** set the version in `Cargo.toml` and `FIRMWARE_VERSION` in `src/main.rs`, rewrite
-`docs/release-notes.md`, commit, then push a matching tag such as `v1.7.3`. GitHub tests,
+`docs/release-notes.md`, commit, then push a matching tag such as `v1.7.4`. GitHub tests,
 builds and publishes it.
 
 ## Credits and license

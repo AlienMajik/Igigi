@@ -4,7 +4,7 @@
 //!
 //! Commands: `c<name>` connect, `t` try every way in, `p` pair,
 //! `n`/`k` pretend to have no keyboard / have one,
-//! `b`/`o` bond / forget, six digits = the PIN to type, `d` disconnect.
+//! `b`/`o` bond / forget, `r` random address and bonding like a phone, six digits = the PIN to type, `d` disconnect.
 
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicU16, Ordering::SeqCst};
@@ -12,10 +12,15 @@ use esp_idf_sys::*;
 use std::sync::Mutex;
 
 const NONE: u16 = 0xFFFF;
+/// Own address type: 0 = the fixed one, 2 = random ones that change, as phones do.
+static OWN_ADDR: AtomicU16 = AtomicU16::new(0);
 static CONN: AtomicU16 = AtomicU16::new(NONE);
 // nus rx, nus tx, to radio, from radio, from num
 static H: [AtomicU16; 5] = [const { AtomicU16::new(0) }; 5];
 static TARGET: Mutex<String> = Mutex::new(String::new());
+static IRK: Mutex<[u8; 16]> = Mutex::new([0; 16]);
+/// The device to connect to, for the main loop: not possible from a callback.
+static FOUND: Mutex<Option<(u8, [u8; 6])>> = Mutex::new(None);
 
 const NUS: [u8; 12] = [0x9e, 0xca, 0xdc, 0x24, 0x0e, 0xe5, 0xa9, 0xe0, 0x93, 0xf3, 0xa3, 0xb5];
 const FIRST: [(usize, [u8; 4]); 3] =
@@ -53,15 +58,16 @@ unsafe extern "C" fn on_gap(ev: *mut ble_gap_event, _a: *mut c_void) -> c_int {
             let name = TARGET.lock().unwrap().clone();
             if !name.is_empty() && adv.windows(name.len()).any(|w| w == name.as_bytes()) {
                 ble_gap_disc_cancel();
-                let addr = d.addr;
-                let rc = ble_gap_connect(0, &addr, 10_000, core::ptr::null(), Some(on_gap), core::ptr::null_mut());
-                println!("@found rc {}", rc);
+                *FOUND.lock().unwrap() = Some((d.addr.type_, d.addr.val));
             }
         }
         BLE_GAP_EVENT_CONNECT => {
             println!("@connected status {}", e.connect.status);
             if e.connect.status == 0 {
                 CONN.store(e.connect.conn_handle, SeqCst);
+                let mut d: ble_gap_conn_desc = core::mem::zeroed();
+                ble_gap_conn_find(e.connect.conn_handle, &mut d);
+                println!("@address random {}", d.our_ota_addr.val != d.our_id_addr.val);
                 ble_gattc_disc_all_chrs(e.connect.conn_handle, 1, 0xFFFF, Some(on_chr), core::ptr::null_mut());
             }
         }
@@ -83,6 +89,8 @@ unsafe extern "C" fn on_gap(ev: *mut ble_gap_event, _a: *mut c_void) -> c_int {
 
 extern "C" {
     fn ble_store_config_init();
+    fn ble_hs_pvcy_set_our_irk(irk: *const u8) -> c_int;
+    fn ble_hs_pvcy_add_entry(addr: *const u8, addr_type: u8, irk: *const u8) -> c_int;
 }
 
 unsafe extern "C" fn keep_bonds(_e: *mut ble_store_status_event, _a: *mut c_void) -> c_int {
@@ -103,6 +111,22 @@ fn write(op: u8, h: u16, data: &[u8]) {
     };
     if rc != 0 {
         println!("@op {} rc {}", op as char, rc);
+    }
+}
+
+fn connect(addr: &ble_addr_t) {
+    unsafe {
+        if OWN_ADDR.load(SeqCst) != 0 {
+            // The controller makes random addresses only for devices on its
+            // list. Setting the key empties the list: an entry left from
+            // pairing would keep it from answering the board.
+            ble_hs_pvcy_set_our_irk(IRK.lock().unwrap().as_ptr());
+            let rc = ble_hs_pvcy_add_entry(addr.val.as_ptr(), addr.type_, [0u8; 16].as_ptr());
+            println!("@listed rc {}", rc);
+        }
+        let own = OWN_ADDR.load(SeqCst) as u8;
+        let rc = ble_gap_connect(own, addr, 10_000, core::ptr::null(), Some(on_gap), core::ptr::null_mut());
+        println!("@found rc {}", rc);
     }
 }
 
@@ -156,6 +180,20 @@ fn command(l: &str) {
             if l == "o" && ble_gap_conn_find(conn, &mut d) == 0 {
                 println!("@forgot rc {}", ble_store_util_delete_peer(&d.peer_id_addr));
             }
+        } else if l == "r" {
+            // Like a phone from now on: a changing random address, and when
+            // bonding the key to recognise it by.
+            OWN_ADDR.store(BLE_OWN_ADDR_RPA_PUBLIC_DEFAULT as u16, SeqCst);
+            let cfg = &mut *core::ptr::addr_of_mut!(ble_hs_cfg);
+            let keys = (BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID) as u8;
+            cfg.set_sm_bonding(1);
+            cfg.sm_our_key_dist = keys;
+            cfg.sm_their_key_dist = keys;
+            // A new identity key each time, as Android has after forgetting
+            // its last device.
+            esp_fill_random(IRK.lock().unwrap().as_mut_ptr().cast(), 16);
+            println!("@irk rc {}", ble_hs_pvcy_set_our_irk(IRK.lock().unwrap().as_ptr()));
+            println!("@phone-like");
         } else if l == "p" {
             println!("@pair rc {}", ble_gap_security_initiate(conn));
         } else if l == "d" {
@@ -196,6 +234,10 @@ fn main() {
                 b'\n' => command(core::mem::take(&mut line).trim()),
                 c => line.push(c as char),
             }
+        }
+        let found = FOUND.lock().unwrap().take();
+        if let Some((type_, val)) = found {
+            connect(&ble_addr_t { type_, val });
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }

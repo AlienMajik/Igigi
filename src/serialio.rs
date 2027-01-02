@@ -65,6 +65,15 @@ pub fn mute_logs() {
     }
 }
 
+/// NimBLE reports every change of the advertisement, which is twice in three
+/// seconds.
+pub fn quiet_nimble() {
+    #[cfg(target_arch = "xtensa")]
+    unsafe {
+        esp_idf_sys::esp_log_level_set(c"NimBLE".as_ptr(), esp_idf_sys::esp_log_level_t_ESP_LOG_WARN);
+    }
+}
+
 pub fn unmute_logs() {
     if LOGS_MUTED.swap(false, Ordering::SeqCst) {
         log::set_max_level(log::LevelFilter::Info);
@@ -74,6 +83,7 @@ pub fn unmute_logs() {
                 b"*\0".as_ptr() as *const core::ffi::c_char,
                 esp_idf_sys::esp_log_level_t_ESP_LOG_INFO,
             );
+            quiet_nimble();
         }
     }
 }

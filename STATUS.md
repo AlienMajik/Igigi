@@ -1,6 +1,43 @@
 # Igigi (formerly LunarCore) — Working State & TODO
 
-Snapshot: 2026-12-30. Firmware **v1.7.3**, runs on Heltec WiFi LoRa 32 **V4**.
+Snapshot: 2027-01-02. Firmware **v1.7.4**, runs on Heltec WiFi LoRa 32 **V4**.
+
+## v1.7.4 — Columba over Bluetooth: switching, restarts (2027-01-02)
+
+Reported: Columba does not get the board out of Meshtastic/MeshCore mode; after a restart it cannot
+reconnect until the board is forgotten and paired again; it receives but does not send.
+
+- **Pairings lost (reproduced with v1.7.3).** NimBLE stores one `rpa_rec` per random address a phone
+  paired with and never removes them. With six, it makes room by unpairing devices until none is
+  left: two rounds of `ble_restart.py` on top of a used table took C6EF from 3 pairings to 0. These
+  records are no longer written, and old ones are erased at start.
+- **New keys not saved.** NimBLE writes keys to flash only when their number changes. A replaced key
+  was gone after a restart. `store_write` deletes first. Found by reading the code.
+- **Changed identity key.** The tablet's IRK differed between two backups (Android seems to make a new
+  one after forgetting its last device). The old one is now removed from the store and the controller.
+- **Both identities take turns** in the advertisement, 1.5 s each, in every mode. Keys go by the
+  identity a device connected to, not by the mode.
+- **One session per port.** AT on USB (also ModemManager's probes) ended a Bluetooth session, and the
+  app's data went to the AT console. Other ports are now listened to on the side.
+- **No silent loss.** App data has its own 48 KB queue (was 24 events shared with everything, oldest
+  dropped); NUS writes are always answered and, like notifications, need the paired link, as in RNode
+  firmware.
+
+Confirmed on the user's two Android devices (2027-01-02): both came back by themselves after each
+restart, without a PIN, within about 1.5 minutes. Messages were confirmed by the receiver both ways,
+a transfer of several KB one way.
+
+The sending failure was seen live and was not in the radio path: the sending phone only asked for the
+path to an address nobody answers for, so no message packet ever reached the board. Once it wrote to
+the address the other phone announces, it was delivered. Such an address can be an outdated contact
+or an unreachable relay. The user fixed it in Columba under Message Delivery & Retrieval (Direct
+instead of Propagated, no retry via relay) and by checking the contact's address, all in one go. To
+tell: log the first 36 bytes of RNode packets; a path request (`x0 08 00 6B9F66014D98...`) carries
+the wanted address right after byte 20.
+
+Tests: `tools/onair/ble_switch.py`, `ble_restart.py` (probe board as a phone with changing address),
+`ble_burst.py`. Known: the probe's first connect after a restart sometimes times out, with v1.7.3 too;
+nothing arrives at the board then.
 
 ## v1.7.3 — Meshtastic over Bluetooth: lost confirmations (2026-12-30)
 
